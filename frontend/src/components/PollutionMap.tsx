@@ -8,6 +8,20 @@ interface PollutionMapProps {
   data: any
 }
 
+interface HeatmapPoint {
+  lat: number
+  lon: number
+  pm25: number
+  intensity: number
+}
+
+interface Sensor {
+  name: string
+  pm25: number
+  lat: number
+  lon: number
+}
+
 const cityCoords: Record<string, [number, number]> = {
   'Delhi': [28.6139, 77.2090],
   'Mumbai': [19.0760, 72.8777],
@@ -28,9 +42,12 @@ const cityCoords: Record<string, [number, number]> = {
 
 export default function PollutionMap({ city, data }: PollutionMapProps) {
   const mapRef = useRef<HTMLDivElement>(null)
+  const mapInstanceRef = useRef<any>(null)
   const [mapLoaded, setMapLoaded] = useState(false)
+  const [heatmapData, setHeatmapData] = useState<HeatmapPoint[]>([])
+  const [showHeatmap, setShowHeatmap] = useState(true)
 
-  const sensors = data?.sensors || [
+  const sensors: Sensor[] = data?.sensors || [
     { name: 'North Zone', pm25: 85, lat: 28.7, lon: 77.1 },
     { name: 'Central Zone', pm25: 72, lat: 28.6, lon: 77.2 },
     { name: 'South Zone', pm25: 68, lat: 28.5, lon: 77.2 },
@@ -44,40 +61,45 @@ export default function PollutionMap({ city, data }: PollutionMapProps) {
     return '#ef4444'
   }
 
-  const getGradient = (pm25: number) => {
-    if (pm25 <= 50) return { 0.0: '#00e400', 0.5: '#10b981', 1.0: '#059669' }
-    if (pm25 <= 100) return { 0.0: '#ffff00', 0.5: '#f59e0b', 1.0: '#d97706' }
-    if (pm25 <= 150) return { 0.0: '#ff7e00', 0.5: '#f97316', 1.0: '#ea580c' }
-    return { 0.0: '#ff0000', 0.5: '#ef4444', 1.0: '#dc2626' }
-  }
+  useEffect(() => {
+    const fetchHeatmap = async () => {
+      try {
+        const response = await fetch(`http://localhost:8000/api/heatmap?city=${city}&resolution=30`)
+        const result = await response.json()
+        if (result.heatmap_points && result.heatmap_points.length > 0) {
+          setHeatmapData(result.heatmap_points)
+        }
+      } catch (error) {
+        console.error('Heatmap fetch error:', error)
+      }
+    }
+    fetchHeatmap()
+  }, [city])
 
   useEffect(() => {
-    if (!mapRef.current) return
-
-    let map: any = null
+    if (!mapRef.current || mapInstanceRef.current) return
 
     const loadMap = async () => {
       try {
         const L = (await import('leaflet')).default
-        await import('leaflet/dist/leaflet.css')
+        require('leaflet/dist/leaflet.css')
 
         const [lat, lng] = cityCoords[city] || cityCoords['Delhi']
 
-        map = L.map(mapRef.current!, {
+        const map = L.map(mapRef.current!, {
           center: [lat, lng],
           zoom: 11,
         })
+        mapInstanceRef.current = map
 
         L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
           attribution: '© OpenStreetMap',
           maxZoom: 19,
         }).addTo(map)
 
-        // Add markers with labels
-        sensors.forEach((sensor) => {
+        sensors.forEach((sensor: Sensor) => {
           const color = getColor(sensor.pm25)
           
-          // Circle marker
           L.circleMarker([sensor.lat, sensor.lon], {
             radius: 15,
             fillColor: color,
@@ -95,23 +117,10 @@ export default function PollutionMap({ city, data }: PollutionMapProps) {
           `)
           .addTo(map)
 
-          // Text label
           L.marker([sensor.lat, sensor.lon], {
             icon: L.divIcon({
               className: '',
-              html: `<div style="
-                background: white;
-                padding: 6px 12px;
-                border-radius: 8px;
-                font-weight: bold;
-                font-size: 12px;
-                color: #1e293b;
-                box-shadow: 0 2px 8px rgba(0,0,0,0.3);
-                border: 2px solid ${color};
-                white-space: nowrap;
-                margin-top: -50px;
-                margin-left: -50px;
-              ">${sensor.name}</div>`,
+              html: `<div style="background: white; padding: 6px 12px; border-radius: 8px; font-weight: bold; font-size: 12px; color: #1e293b; box-shadow: 0 2px 8px rgba(0,0,0,0.3); border: 2px solid ${color}; white-space: nowrap; margin-top: -50px; margin-left: -50px;">${sensor.name}</div>`,
               iconSize: [100, 40],
               iconAnchor: [50, 50]
             })
@@ -127,26 +136,61 @@ export default function PollutionMap({ city, data }: PollutionMapProps) {
     loadMap()
 
     return () => {
-      if (map) {
-        map.remove()
+      if (mapInstanceRef.current) {
+        mapInstanceRef.current.remove()
+        mapInstanceRef.current = null
       }
     }
-  }, [city, sensors])
+  }, [])
+
+  useEffect(() => {
+    if (!mapInstanceRef.current || !mapLoaded) return
+
+    const addHeatmap = async () => {
+      try {
+        const L = (await import('leaflet')).default
+        
+        mapInstanceRef.current.eachLayer((layer: any) => {
+          if (layer.options && layer.options.isHeatmap) {
+            mapInstanceRef.current.removeLayer(layer)
+          }
+        })
+        
+        if (showHeatmap && heatmapData.length > 0) {
+          heatmapData.forEach(point => {
+            const color = point.pm25 <= 50 ? '#10b981' : 
+                         point.pm25 <= 100 ? '#f59e0b' : 
+                         point.pm25 <= 150 ? '#f97316' : '#ef4444'
+            
+            L.circleMarker([point.lat, point.lon], {
+              radius: 6,
+              fillColor: color,
+              color: color,
+              weight: 0,
+              opacity: 0.5,
+              fillOpacity: 0.5,
+              isHeatmap: true
+            } as any).addTo(mapInstanceRef.current)
+          })
+        }
+      } catch (error) {
+        console.error('Heatmap error:', error)
+      }
+    }
+
+    addHeatmap()
+  }, [heatmapData, showHeatmap, mapLoaded])
 
   return (
-    <motion.div
-      initial={{ opacity: 0, x: -20 }}
-      animate={{ opacity: 1, x: 0 }}
-      transition={{ delay: 0.3 }}
-      className="glass rounded-3xl p-6 md:p-8"
-    >
-      <h2 className="text-2xl font-bold mb-6">Pollution Heatmap</h2>
+    <motion.div initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.3 }} className="glass rounded-3xl p-6 md:p-8">
+      <div className="flex items-center justify-between mb-6">
+        <h2 className="text-2xl font-bold">Pollution Heatmap</h2>
+        <button onClick={() => setShowHeatmap(!showHeatmap)} className="px-4 py-2 text-sm font-medium rounded-lg transition-colors" style={{ background: showHeatmap ? '#3b82f6' : '#e5e7eb', color: showHeatmap ? 'white' : '#374151' }}>
+          {showHeatmap ? '🧠 Hide' : '🧠 Show'} Spatial Interpolation
+        </button>
+      </div>
       
-      <div 
-        ref={mapRef} 
-        className="h-80 rounded-2xl overflow-hidden border-2 border-slate-300 bg-slate-100"
-        style={{ position: 'relative' }}
-      >
+      <div ref={mapRef} className="h-80 rounded-2xl overflow-hidden border-2 border-slate-300 bg-slate-100" style={{ position: 'relative' }}>
         {!mapLoaded && (
           <div className="absolute inset-0 flex items-center justify-center bg-slate-100">
             <div className="text-slate-600">Loading map...</div>
@@ -154,25 +198,24 @@ export default function PollutionMap({ city, data }: PollutionMapProps) {
         )}
       </div>
 
-      <div className="mt-6 grid grid-cols-2 gap-3">
-        {sensors.map((sensor, index) => (
-          <motion.div
-            key={sensor.name}
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.7 + index * 0.1 }}
-            className="flex items-center gap-2 p-3 bg-white rounded-xl border border-slate-200"
-          >
-            <div 
-              className="w-3 h-3 rounded-full" 
-              style={{ backgroundColor: getColor(sensor.pm25) }}
-            />
+      <div className="mt-6 space-y-3">
+        {heatmapData.length > 0 && (
+          <div className="p-3 bg-blue-50 rounded-xl border border-blue-200">
+            <p className="text-xs font-medium text-blue-900">🗺️ Spatial Interpolation: {heatmapData.length} points (IDW method)</p>
+          </div>
+        )}
+        
+        <div className="grid grid-cols-2 gap-3">
+        {sensors.map((sensor: Sensor, index: number) => (
+          <motion.div key={sensor.name} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.7 + index * 0.1 }} className="flex items-center gap-2 p-3 bg-white rounded-xl border border-slate-200">
+            <div className="w-3 h-3 rounded-full" style={{ backgroundColor: getColor(sensor.pm25) }} />
             <div className="flex-1">
               <p className="text-xs font-medium text-slate-900">{sensor.name}</p>
               <p className="text-xs text-slate-600">{sensor.pm25} µg/m³</p>
             </div>
           </motion.div>
         ))}
+        </div>
       </div>
     </motion.div>
   )

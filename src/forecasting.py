@@ -2106,6 +2106,108 @@ def train_and_evaluate(
     return forecaster, results
 
 
+# =============================================================================
+# HYBRID ENSEMBLE FORECASTER (LSTM + XGBoost)
+# =============================================================================
+
+class HybridEnsembleForecaster:
+    """
+    Hybrid ensemble combining LSTM and XGBoost predictions.
+    - LSTM: Captures temporal dependencies and sequential patterns
+    - XGBoost: Handles feature interactions and non-linear relationships
+    - Ensemble: Weighted average for robust predictions
+    """
+    
+    def __init__(self, lstm_weight: float = 0.6, lstm_architecture: str = 'bidirectional'):
+        self.lstm = LSTMForecaster(architecture=lstm_architecture)
+        self.xgboost = XGBoostForecaster()
+        self.lstm_weight = lstm_weight
+        self.xgb_weight = 1 - lstm_weight
+        self.is_trained = False
+        self.metrics = {}
+    
+    def train(self, df: pd.DataFrame, target_col: str = 'pm25', 
+             epochs: int = 30, verbose: int = 0) -> Dict:
+        """Train both LSTM and XGBoost models."""
+        logger.info("Training Hybrid Ensemble (LSTM + XGBoost)...")
+        
+        # Train LSTM
+        X_lstm, y_lstm = self.lstm.prepare_data(df, target_col)
+        split = int(len(X_lstm) * 0.8)
+        lstm_result = self.lstm.train(
+            X_lstm[:split], y_lstm[:split], 
+            X_lstm[split:], y_lstm[split:],
+            epochs=epochs, verbose=verbose
+        )
+        
+        # Train XGBoost
+        X_xgb = df.drop(columns=[target_col, 'timestamp'], errors='ignore')
+        y_xgb = df[target_col]
+        xgb_result = self.xgboost.train(X_xgb, y_xgb)
+        
+        self.is_trained = True
+        
+        return {
+            'lstm': lstm_result,
+            'xgboost': xgb_result,
+            'ensemble_weights': {'lstm': self.lstm_weight, 'xgboost': self.xgb_weight}
+        }
+    
+    def predict_next_6_hours(self, recent_data: pd.DataFrame,
+                            current_timestamp: Optional[datetime] = None) -> Dict:
+        """Generate 6-hour forecast using ensemble."""
+        if not self.is_trained:
+            raise ValueError("Model not trained. Call train() first.")
+        
+        # Get predictions from both models
+        lstm_pred = self.lstm.predict_next_6_hours(recent_data, current_timestamp)
+        xgb_pred = self.xgboost.predict_next_6_hours(recent_data.tail(1), current_timestamp)
+        
+        # Weighted ensemble
+        predictions = [
+            self.lstm_weight * l + self.xgb_weight * x
+            for l, x in zip(lstm_pred['predictions'], xgb_pred['predictions'])
+        ]
+        
+        # Ensemble confidence intervals
+        confidence_lower = [
+            self.lstm_weight * l + self.xgb_weight * x
+            for l, x in zip(lstm_pred['confidence_lower'], xgb_pred['confidence_lower'])
+        ]
+        confidence_upper = [
+            self.lstm_weight * l + self.xgb_weight * x
+            for l, x in zip(lstm_pred['confidence_upper'], xgb_pred['confidence_upper'])
+        ]
+        
+        return {
+            'timestamps': lstm_pred['timestamps'],
+            'predictions': predictions,
+            'confidence_lower': confidence_lower,
+            'confidence_upper': confidence_upper,
+            'model': f'Hybrid-Ensemble (LSTM:{self.lstm_weight:.0%}, XGB:{self.xgb_weight:.0%})',
+            'forecast_generated_at': lstm_pred['forecast_generated_at']
+        }
+    
+    def evaluate(self, test_data: pd.DataFrame, target_col: str = 'pm25') -> Dict:
+        """Evaluate ensemble on test data."""
+        # Prepare LSTM test data
+        X_lstm, y_lstm = self.lstm.prepare_data(test_data, target_col)
+        lstm_metrics = self.lstm.evaluate(X_lstm, y_lstm)
+        
+        # Prepare XGBoost test data
+        X_xgb = test_data.drop(columns=[target_col, 'timestamp'], errors='ignore')
+        y_xgb = test_data[target_col]
+        xgb_metrics = self.xgboost.evaluate(X_xgb, y_xgb)
+        
+        self.metrics = {
+            'lstm': lstm_metrics,
+            'xgboost': xgb_metrics,
+            'ensemble_weights': {'lstm': self.lstm_weight, 'xgboost': self.xgb_weight}
+        }
+        
+        return self.metrics
+
+
 if __name__ == "__main__":
     # Test the forecaster
     from data_loader import OpenAQDataLoader

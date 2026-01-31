@@ -1,0 +1,5 @@
+,rmse,mae,mape
+XGBoost,5.76,4.2,5.6
+Persistence,44.0,36.14,38.2
+Moving_Average,40.5,32.95,35.9
+Seasonal,37.18,31.96,36.8

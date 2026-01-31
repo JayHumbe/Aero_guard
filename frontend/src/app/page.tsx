@@ -7,6 +7,7 @@ import MetricsGrid from '@/components/MetricsGrid'
 import ForecastChart from '@/components/ForecastChart'
 import PollutionMap from '@/components/PollutionMap'
 import Recommendations from '@/components/Recommendations'
+import Explanations from '@/components/Explanations'
 import { fetchAirQualityData } from '@/lib/api'
 
 export default function Home() {
@@ -40,6 +41,7 @@ export default function Home() {
             className="space-y-6"
           >
             <MetricsGrid data={data} />
+            <Explanations explanations={data?.explanations} />
             <ForecastChart data={data} />
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               <PollutionMap city={city} data={data} />
