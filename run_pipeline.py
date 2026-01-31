@@ -1,7 +1,6 @@
 
 import argparse
 import sys
-import argparse
 from pathlib import Path
 from datetime import datetime
 import time
@@ -158,7 +157,7 @@ def main():
         print("-" * 40)
         
         if eval_metrics['rmse'] < 50:
-             print("  🌟 STATUS: EXCELLENT PERFORMACE")
+             print("  🌟 STATUS: EXCELLENT PERFORMANCE")
         elif eval_metrics['rmse'] < 80:
              print("  ✅ STATUS: GOOD PERFORMANCE")
         else:
