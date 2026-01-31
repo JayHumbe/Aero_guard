@@ -123,6 +123,83 @@ def explain_forecast(model, X: np.ndarray, feature_names: List[str], prediction:
     return explainer.explain_prediction(X[-1], prediction)
 
 
+def generate_explanation(
+    current_conditions: Dict,
+    forecast: List[float],
+    shap_top_factors: List[Dict]
+) -> str:
+    """
+    Generate natural language explanations for AQI predictions.
+    
+    Args:
+        current_conditions: Dict with keys like 'wind_speed', 'humidity', 
+                           'is_rush_hour', 'pm25_lag_6h', etc.
+        forecast: List of forecasted AQI values for next hours
+        shap_top_factors: List of dicts with 'feature' and 'contribution' keys
+        
+    Returns:
+        Human-readable explanation string combining top factors
+    """
+    explanations = []
+    
+    # Wind speed check
+    wind_speed = current_conditions.get('wind_speed', None)
+    if wind_speed is not None and wind_speed < 2:
+        explanations.append(f"🌫️ Low wind speed ({wind_speed:.1f} m/s) is preventing pollutant dispersion")
+    
+    # Rush hour check
+    is_rush_hour = current_conditions.get('is_rush_hour', False)
+    if is_rush_hour:
+        explanations.append("🚗 Rush hour traffic is contributing to elevated emissions")
+    
+    # Humidity check
+    humidity = current_conditions.get('humidity', None)
+    if humidity is not None and humidity > 75:
+        explanations.append(f"💧 High humidity ({humidity:.0f}%) is trapping pollutants near ground level")
+    
+    # PM2.5 lag check
+    pm25_lag_6h = current_conditions.get('pm25_lag_6h', None)
+    pm25_threshold = current_conditions.get('pm25_lag_threshold', 35)  # Default WHO guideline
+    if pm25_lag_6h is not None and pm25_lag_6h > pm25_threshold:
+        explanations.append("⏰ Pollution has persisted for past 6+ hours")
+    
+    # Forecast trend analysis
+    if len(forecast) >= 2:
+        trend = forecast[-1] - forecast[0]
+        if trend > 5:  # Significant increase threshold
+            explanations.append("📈 AQI expected to rise over next 3 hours")
+        elif trend < -5:  # Significant decrease threshold
+            explanations.append("📉 Conditions expected to improve soon")
+    
+    # Add SHAP-based explanations for top factors not already covered
+    covered_features = {'wind_speed', 'is_rush_hour', 'humidity', 'pm25_lag_6h'}
+    shap_explanations = []
+    
+    for factor in shap_top_factors[:3]:
+        feature = factor.get('feature', '')
+        contribution = factor.get('contribution', 0)
+        
+        # Skip if already explained by template
+        if any(covered in feature.lower() for covered in covered_features):
+            continue
+            
+        direction = "increasing" if contribution > 0 else "decreasing"
+        feature_display = feature.replace('_', ' ').title()
+        shap_explanations.append(f"📊 {feature_display} is {direction} the AQI prediction")
+    
+    # Combine explanations (prioritize template-based, then add SHAP)
+    all_explanations = explanations + shap_explanations
+    
+    # Return top 2-3 most relevant factors
+    if not all_explanations:
+        return "✅ Current conditions are within normal parameters."
+    
+    # Limit to top 3 explanations
+    selected = all_explanations[:3]
+    
+    return "\n".join(selected)
+
+
 if __name__ == "__main__":
     from sklearn.ensemble import RandomForestRegressor
     
