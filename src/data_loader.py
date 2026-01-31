@@ -682,19 +682,384 @@ class OpenAQDataLoader:
         return report
 
 
+# =============================================================================
+# WEATHER DATA FETCHER
+# =============================================================================
+
+class WeatherDataFetcher:
+    """
+    Dedicated weather data fetcher using Open-Meteo API (free, no API key required).
+    
+    Provides:
+    - Historical weather data fetching
+    - Weather forecast data fetching
+    - Intelligent merging with air quality data
+    - Timezone handling (UTC conversion)
+    - Gap filling with appropriate strategies
+    
+    API Reference: https://open-meteo.com/
+    """
+    
+    # Open-Meteo API endpoints
+    HISTORICAL_URL = "https://archive-api.open-meteo.com/v1/archive"
+    FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+    
+    # Weather parameters to fetch
+    WEATHER_PARAMS = [
+        'temperature_2m',
+        'relative_humidity_2m', 
+        'wind_speed_10m',
+        'wind_direction_10m',
+        'precipitation',
+        'surface_pressure',
+        'cloud_cover'
+    ]
+    
+    # Column name mapping for cleaner output
+    COLUMN_MAPPING = {
+        'temperature_2m': 'temperature',
+        'relative_humidity_2m': 'humidity',
+        'wind_speed_10m': 'wind_speed',
+        'wind_direction_10m': 'wind_direction',
+        'precipitation': 'precipitation',
+        'surface_pressure': 'pressure',
+        'cloud_cover': 'cloud_cover'
+    }
+    
+    def __init__(self, rate_limit: float = 1.0):
+        """
+        Initialize the weather data fetcher.
+        
+        Args:
+            rate_limit: Maximum requests per second (default: 1.0)
+        """
+        self.rate_limiter = RateLimiter(rate_limit)
+        self.session = requests.Session()
+        self.session.headers.update({
+            'Accept': 'application/json',
+            'User-Agent': 'AeroGuard/1.0'
+        })
+    
+    @retry_with_backoff(max_retries=3, base_delay=2.0)
+    def _make_request(self, url: str, params: Dict) -> Dict:
+        """Make a rate-limited request to the Open-Meteo API."""
+        self.rate_limiter.wait()
+        response = self.session.get(url, params=params, timeout=30)
+        response.raise_for_status()
+        return response.json()
+    
+    def fetch_historical_weather(
+        self,
+        lat: float,
+        lon: float,
+        start_date: datetime,
+        end_date: datetime
+    ) -> pd.DataFrame:
+        """
+        Fetch historical hourly weather data.
+        
+        Args:
+            lat: Latitude of the location
+            lon: Longitude of the location
+            start_date: Start date for historical data
+            end_date: End date for historical data
+            
+        Returns:
+            DataFrame with hourly weather data (timestamps in UTC)
+        """
+        logger.info(f"Fetching historical weather for ({lat:.4f}, {lon:.4f}) from {start_date.date()} to {end_date.date()}")
+        
+        # Ensure dates are not in the future for historical API
+        now = datetime.now()
+        if end_date > now:
+            end_date = now - timedelta(days=1)
+        if start_date > end_date:
+            logger.warning("Start date is after end date, returning empty DataFrame")
+            return pd.DataFrame()
+        
+        params = {
+            'latitude': lat,
+            'longitude': lon,
+            'start_date': start_date.strftime('%Y-%m-%d'),
+            'end_date': end_date.strftime('%Y-%m-%d'),
+            'hourly': ','.join(self.WEATHER_PARAMS),
+            'timezone': 'UTC'  # Always fetch in UTC for consistency
+        }
+        
+        try:
+            data = self._make_request(self.HISTORICAL_URL, params)
+            df = self._parse_hourly_response(data)
+            
+            # Fill gaps
+            df = self._fill_gaps(df)
+            
+            logger.info(f"Fetched {len(df)} historical weather records")
+            return df
+            
+        except requests.HTTPError as e:
+            if e.response.status_code == 400:
+                logger.warning(f"Historical data not available for date range. Error: {e}")
+                return pd.DataFrame()
+            raise
+        except Exception as e:
+            logger.error(f"Error fetching historical weather: {e}")
+            return pd.DataFrame()
+    
+    def fetch_forecast_weather(
+        self,
+        lat: float,
+        lon: float,
+        hours: int = 12
+    ) -> pd.DataFrame:
+        """
+        Fetch weather forecast data.
+        
+        Args:
+            lat: Latitude of the location
+            lon: Longitude of the location
+            hours: Number of hours to forecast (default: 12, max: 168)
+            
+        Returns:
+            DataFrame with hourly forecast data (timestamps in UTC)
+        """
+        logger.info(f"Fetching {hours}h weather forecast for ({lat:.4f}, {lon:.4f})")
+        
+        # Clamp hours to valid range
+        hours = max(1, min(hours, 168))
+        
+        # Calculate forecast days needed
+        forecast_days = min(7, (hours // 24) + 1)
+        
+        params = {
+            'latitude': lat,
+            'longitude': lon,
+            'hourly': ','.join(self.WEATHER_PARAMS),
+            'forecast_days': forecast_days,
+            'timezone': 'UTC'
+        }
+        
+        try:
+            data = self._make_request(self.FORECAST_URL, params)
+            df = self._parse_hourly_response(data)
+            
+            # Filter to requested forecast window
+            now = datetime.now(df['timestamp'].dt.tz) if df['timestamp'].dt.tz else datetime.utcnow()
+            # Make now timezone-aware if df timestamps are timezone-aware
+            if df['timestamp'].dt.tz is not None and now.tzinfo is None:
+                from pytz import UTC
+                now = now.replace(tzinfo=UTC)
+            
+            df = df[df['timestamp'] >= now].head(hours)
+            
+            logger.info(f"Fetched {len(df)} forecast weather records")
+            return df
+            
+        except Exception as e:
+            logger.error(f"Error fetching weather forecast: {e}")
+            return pd.DataFrame()
+    
+    def _parse_hourly_response(self, data: Dict) -> pd.DataFrame:
+        """Parse Open-Meteo hourly response into DataFrame."""
+        hourly = data.get('hourly', {})
+        
+        if not hourly or 'time' not in hourly:
+            return pd.DataFrame()
+        
+        # Build DataFrame with renamed columns
+        df_data = {'timestamp': pd.to_datetime(hourly['time'], utc=True)}
+        
+        for api_name, clean_name in self.COLUMN_MAPPING.items():
+            if api_name in hourly:
+                df_data[clean_name] = hourly[api_name]
+        
+        df = pd.DataFrame(df_data)
+        return df
+    
+    def _fill_gaps(
+        self,
+        df: pd.DataFrame,
+        short_gap_hours: int = 2,
+        long_gap_hours: int = 6
+    ) -> pd.DataFrame:
+        """
+        Fill gaps in weather data intelligently.
+        
+        Strategy:
+        - Short gaps (<= 2 hours): Forward fill
+        - Medium gaps (2-6 hours): Linear interpolation
+        - Long gaps (> 6 hours): Leave as NaN
+        
+        Args:
+            df: DataFrame with weather data
+            short_gap_hours: Threshold for short gaps (forward fill)
+            long_gap_hours: Threshold for long gaps (leave NaN)
+            
+        Returns:
+            DataFrame with gaps filled
+        """
+        if df.empty:
+            return df
+        
+        # Ensure hourly frequency
+        df = df.set_index('timestamp')
+        df = df.resample('h').asfreq()
+        
+        # Get numeric columns
+        numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+        
+        for col in numeric_cols:
+            # First, forward fill short gaps (up to 2 hours)
+            df[col] = df[col].ffill(limit=short_gap_hours)
+            
+            # Then, interpolate medium gaps (up to 6 hours total)
+            df[col] = df[col].interpolate(method='linear', limit=long_gap_hours - short_gap_hours)
+        
+        df = df.reset_index()
+        return df
+    
+    def merge_with_air_quality(
+        self,
+        air_quality_df: pd.DataFrame,
+        weather_df: pd.DataFrame,
+        tolerance: str = '1h'
+    ) -> pd.DataFrame:
+        """
+        Intelligently merge weather data with air quality data on timestamp.
+        
+        Uses pandas merge_asof for nearest-timestamp matching with tolerance.
+        
+        Args:
+            air_quality_df: DataFrame with air quality data (must have 'timestamp' column)
+            weather_df: DataFrame with weather data (must have 'timestamp' column)
+            tolerance: Maximum time difference for matching (default: '1h')
+            
+        Returns:
+            Combined DataFrame with both air quality and weather data
+        """
+        if air_quality_df.empty:
+            logger.warning("Air quality DataFrame is empty")
+            return air_quality_df
+        
+        if weather_df.empty:
+            logger.warning("Weather DataFrame is empty, returning air quality data with NaN weather columns")
+            for col in self.COLUMN_MAPPING.values():
+                if col not in air_quality_df.columns:
+                    air_quality_df[col] = np.nan
+            return air_quality_df
+        
+        logger.info(f"Merging {len(air_quality_df)} air quality records with {len(weather_df)} weather records")
+        
+        # Ensure timestamp columns are datetime and timezone-aware (UTC)
+        aq_df = air_quality_df.copy()
+        w_df = weather_df.copy()
+        
+        aq_df['timestamp'] = pd.to_datetime(aq_df['timestamp'], utc=True)
+        w_df['timestamp'] = pd.to_datetime(w_df['timestamp'], utc=True)
+        
+        # Sort both DataFrames by timestamp (required for merge_asof)
+        aq_df = aq_df.sort_values('timestamp').reset_index(drop=True)
+        w_df = w_df.sort_values('timestamp').reset_index(drop=True)
+        
+        # Identify weather columns to merge (exclude timestamp)
+        weather_cols = [col for col in w_df.columns if col != 'timestamp']
+        
+        # Remove existing weather columns from air quality df to avoid duplicates
+        for col in weather_cols:
+            if col in aq_df.columns:
+                aq_df = aq_df.drop(columns=[col])
+        
+        # Perform merge_asof (nearest timestamp match within tolerance)
+        merged = pd.merge_asof(
+            aq_df,
+            w_df,
+            on='timestamp',
+            tolerance=pd.Timedelta(tolerance),
+            direction='nearest'
+        )
+        
+        # Fill any remaining gaps with forward/backward fill
+        for col in weather_cols:
+            if col in merged.columns:
+                merged[col] = merged[col].ffill().bfill()
+        
+        logger.info(f"Merge complete. Result: {len(merged)} records with {len(merged.columns)} columns")
+        
+        return merged
+    
+    def fetch_and_merge(
+        self,
+        air_quality_df: pd.DataFrame,
+        lat: float,
+        lon: float,
+        include_forecast: bool = False,
+        forecast_hours: int = 12
+    ) -> pd.DataFrame:
+        """
+        Convenience method: Fetch weather data and merge with air quality in one call.
+        
+        Args:
+            air_quality_df: DataFrame with air quality data
+            lat: Latitude for weather data
+            lon: Longitude for weather data
+            include_forecast: Whether to also fetch forecast data
+            forecast_hours: Hours of forecast to fetch (if include_forecast=True)
+            
+        Returns:
+            Combined DataFrame
+        """
+        if air_quality_df.empty:
+            return air_quality_df
+        
+        # Determine date range from air quality data
+        aq_df = air_quality_df.copy()
+        aq_df['timestamp'] = pd.to_datetime(aq_df['timestamp'])
+        
+        start_date = aq_df['timestamp'].min()
+        end_date = aq_df['timestamp'].max()
+        
+        # Handle timezone-aware timestamps
+        if start_date.tzinfo is not None:
+            start_date = start_date.replace(tzinfo=None)
+            end_date = end_date.replace(tzinfo=None)
+        
+        # Fetch historical weather
+        weather_df = self.fetch_historical_weather(lat, lon, start_date, end_date)
+        
+        # Optionally add forecast
+        if include_forecast:
+            forecast_df = self.fetch_forecast_weather(lat, lon, forecast_hours)
+            if not forecast_df.empty and not weather_df.empty:
+                weather_df = pd.concat([weather_df, forecast_df], ignore_index=True)
+                weather_df = weather_df.drop_duplicates(subset=['timestamp']).sort_values('timestamp')
+            elif forecast_df.empty is False:
+                weather_df = forecast_df
+        
+        # Merge
+        return self.merge_with_air_quality(air_quality_df, weather_df)
+
+
+# =============================================================================
+# CONVENIENCE FUNCTIONS
+# =============================================================================
+
 # Convenience function
 def get_openaq_loader(cache_dir: str = "cache") -> OpenAQDataLoader:
     """Factory function to create an OpenAQ data loader."""
     return OpenAQDataLoader(cache_dir=cache_dir)
 
 
+def get_weather_fetcher(rate_limit: float = 1.0) -> WeatherDataFetcher:
+    """Factory function to create a weather data fetcher."""
+    return WeatherDataFetcher(rate_limit=rate_limit)
+
+
 if __name__ == "__main__":
     # Example usage
-    loader = OpenAQDataLoader(cache_dir="cache")
+    print("=" * 60)
+    print("Testing OpenAQ Data Loader")
+    print("=" * 60)
     
-    # Test with Delhi
-    print("Testing OpenAQ Data Loader...")
-    print("-" * 50)
+    loader = OpenAQDataLoader(cache_dir="cache")
     
     # Fetch measurements
     df = loader.fetch_city_measurements(
@@ -715,3 +1080,52 @@ if __name__ == "__main__":
     print(f"  Total records: {report['total_records']}")
     print(f"  Date range: {report['date_range']}")
     print(f"  Temporal completeness: {report.get('temporal_completeness', 'N/A')}%")
+    
+    # Test WeatherDataFetcher
+    print("\n" + "=" * 60)
+    print("Testing Weather Data Fetcher")
+    print("=" * 60)
+    
+    weather_fetcher = WeatherDataFetcher()
+    
+    # Test historical weather
+    from datetime import datetime, timedelta
+    end_date = datetime.now() - timedelta(days=1)
+    start_date = end_date - timedelta(days=3)
+    
+    weather_df = weather_fetcher.fetch_historical_weather(
+        lat=28.6139,  # Delhi
+        lon=77.2090,
+        start_date=start_date,
+        end_date=end_date
+    )
+    
+    print(f"\nHistorical weather shape: {weather_df.shape}")
+    if not weather_df.empty:
+        print(f"Weather columns: {weather_df.columns.tolist()}")
+        print(f"\nFirst few rows:")
+        print(weather_df.head())
+    
+    # Test forecast weather
+    forecast_df = weather_fetcher.fetch_forecast_weather(
+        lat=28.6139,
+        lon=77.2090,
+        hours=12
+    )
+    
+    print(f"\nForecast weather shape: {forecast_df.shape}")
+    if not forecast_df.empty:
+        print(f"Forecast columns: {forecast_df.columns.tolist()}")
+        print(f"\nFirst few rows:")
+        print(forecast_df.head())
+    
+    # Test merge functionality
+    if not df.empty and not weather_df.empty:
+        print("\n" + "-" * 40)
+        print("Testing merge functionality")
+        print("-" * 40)
+        
+        merged = weather_fetcher.merge_with_air_quality(df, weather_df)
+        print(f"Merged DataFrame shape: {merged.shape}")
+        print(f"Merged columns: {merged.columns.tolist()}")
+
