@@ -1,17 +1,25 @@
 """
 XGBoost Forecasting Model for AeroGuard
 Production-ready air quality prediction with 6-hour forecast horizon.
+Comprehensive model comparison and ensemble framework for hackathon evaluation.
 """
 
 import pandas as pd
 import numpy as np
 import xgboost as xgb
-from sklearn.metrics import mean_squared_error, mean_absolute_error
-from typing import Dict, List, Optional, Tuple
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import Ridge
+from typing import Dict, List, Optional, Tuple, Any
 import pickle
+import json
+import os
+import sys
+import time
 from pathlib import Path
 from datetime import datetime, timedelta
 import logging
+import warnings
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -2100,10 +2108,1228 @@ def train_and_evaluate(
     print("=" * 50)
     print(f"XGBoost:  RMSE={xgb_metrics['rmse']:.2f}, MAE={xgb_metrics['mae']:.2f}")
     print(f"Baseline: RMSE={baseline_metrics['rmse']:.2f}, MAE={baseline_metrics['mae']:.2f}")
-    print(f"Improvement: RMSE {results['improvement']['rmse_reduction']}, MAE {results['improvement']['mae_reduction']}")
+    print(f"Improvement: RMSE {results['improvement']['rmse_reduction']}, MAE {results['improvement']['rmse_reduction']}")
     print("=" * 50)
     
     return forecaster, results
+
+
+# =============================================================================
+# RANDOM FOREST FORECASTER
+# =============================================================================
+
+class RandomForestForecaster:
+    """
+    Random Forest model for PM2.5 forecasting.
+    Ensemble of decision trees with robust predictions.
+    """
+    
+    DEFAULT_PARAMS = {
+        'n_estimators': 200,
+        'max_depth': 10,
+        'min_samples_split': 5,
+        'min_samples_leaf': 2,
+        'random_state': 42,
+        'n_jobs': -1
+    }
+    
+    FEATURE_COLUMNS = [
+        'hour', 'day_of_week', 'is_weekend', 'is_rush_hour',
+        'pm25_lag_1h', 'pm25_lag_3h', 'pm25_lag_6h',
+        'pm25_rolling_mean_6h', 'pm25_diff_1h'
+    ]
+    
+    OPTIONAL_FEATURES = ['temperature', 'humidity', 'wind_speed', 'wind_direction']
+    
+    def __init__(self, params: Optional[Dict] = None):
+        self.params = {**self.DEFAULT_PARAMS, **(params or {})}
+        self.model = None
+        self.feature_names = None
+        self.is_trained = False
+        self.training_metrics = {}
+    
+    def _get_available_features(self, df: pd.DataFrame) -> List[str]:
+        available = []
+        for col in self.FEATURE_COLUMNS:
+            if col in df.columns:
+                available.append(col)
+        for col in self.OPTIONAL_FEATURES:
+            if col in df.columns:
+                available.append(col)
+        return available
+    
+    def train(self, X_train: pd.DataFrame, y_train: pd.Series) -> Dict:
+        start_time = time.time()
+        logger.info(f"Training Random Forest model with {len(X_train)} samples...")
+        
+        self.feature_names = self._get_available_features(X_train)
+        X = X_train[self.feature_names].copy()
+        X = X.fillna(X.mean())
+        
+        self.model = RandomForestRegressor(**self.params)
+        self.model.fit(X, y_train)
+        
+        self.is_trained = True
+        
+        train_pred = self.model.predict(X)
+        training_time = time.time() - start_time
+        
+        self.training_metrics = {
+            'rmse': np.sqrt(mean_squared_error(y_train, train_pred)),
+            'mae': mean_absolute_error(y_train, train_pred),
+            'samples': len(X_train),
+            'features': len(self.feature_names),
+            'training_time_seconds': training_time
+        }
+        
+        logger.info(f"Training complete! RMSE: {self.training_metrics['rmse']:.2f}")
+        return self.training_metrics
+    
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        if not self.is_trained:
+            raise ValueError("Model not trained. Call train() first.")
+        
+        X_pred = X[self.feature_names].copy()
+        X_pred = X_pred.fillna(X_pred.mean())
+        
+        predictions = self.model.predict(X_pred)
+        return np.clip(predictions, 0, 999)
+    
+    def evaluate(self, X_test: pd.DataFrame, y_test: pd.Series) -> Dict:
+        predictions = self.predict(X_test)
+        
+        rmse = np.sqrt(mean_squared_error(y_test, predictions))
+        mae = mean_absolute_error(y_test, predictions)
+        r2 = r2_score(y_test, predictions)
+        
+        y_test_safe = np.where(y_test == 0, 1e-10, y_test)
+        mape = np.mean(np.abs((y_test - predictions) / y_test_safe)) * 100
+        
+        return {
+            'rmse': float(rmse),
+            'mae': float(mae),
+            'mape': float(mape),
+            'r2': float(r2),
+            'samples': len(y_test)
+        }
+    
+    def get_feature_importance(self, top_n: int = 10) -> pd.DataFrame:
+        if not self.is_trained:
+            raise ValueError("Model not trained.")
+        
+        importance = self.model.feature_importances_
+        df = pd.DataFrame({
+            'feature': self.feature_names,
+            'importance': importance
+        }).sort_values('importance', ascending=False)
+        
+        df['importance_pct'] = (df['importance'] / df['importance'].sum() * 100).round(2)
+        return df.head(top_n).reset_index(drop=True)
+    
+    def save_model(self, path: str) -> None:
+        if not self.is_trained:
+            raise ValueError("No trained model to save.")
+        
+        filepath = Path(path)
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+        
+        model_data = {
+            'model': self.model,
+            'params': self.params,
+            'feature_names': self.feature_names,
+            'training_metrics': self.training_metrics,
+            'saved_at': datetime.now().isoformat()
+        }
+        
+        with open(filepath, 'wb') as f:
+            pickle.dump(model_data, f)
+        
+        logger.info(f"Model saved to {filepath}")
+    
+    @classmethod
+    def load_model(cls, path: str) -> 'RandomForestForecaster':
+        with open(path, 'rb') as f:
+            model_data = pickle.load(f)
+        
+        forecaster = cls(params=model_data['params'])
+        forecaster.model = model_data['model']
+        forecaster.feature_names = model_data['feature_names']
+        forecaster.training_metrics = model_data['training_metrics']
+        forecaster.is_trained = True
+        
+        return forecaster
+
+
+# =============================================================================
+# COMPREHENSIVE MODEL COMPARISON FRAMEWORK
+# =============================================================================
+
+def calculate_horizon_metrics(y_true: np.ndarray, y_pred: np.ndarray, 
+                               horizons: List[int] = [1, 3, 6]) -> Dict[str, float]:
+    """Calculate RMSE at specific forecast horizons."""
+    metrics = {}
+    for h in horizons:
+        if len(y_true) >= h and len(y_pred) >= h:
+            # Get samples at each horizon offset
+            rmse_h = np.sqrt(mean_squared_error(y_true[:h], y_pred[:h]))
+            metrics[f'rmse_{h}h'] = float(rmse_h)
+        else:
+            metrics[f'rmse_{h}h'] = np.nan
+    return metrics
+
+
+def get_model_size_mb(model: Any) -> float:
+    """Get approximate model size in MB."""
+    try:
+        import tempfile
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.pkl') as f:
+            pickle.dump(model, f)
+            size_bytes = os.path.getsize(f.name)
+        os.unlink(f.name)
+        return size_bytes / (1024 * 1024)
+    except Exception:
+        return 0.0
+
+
+def compare_all_models(
+    train_df: pd.DataFrame,
+    val_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    target_column: str = 'pm25',
+    skip_lstm: bool = False,
+    save_dir: str = 'models'
+) -> Dict:
+    """
+    Compare all forecasting models systematically.
+    
+    Args:
+        train_df: Training DataFrame with features
+        val_df: Validation DataFrame for hyperparameter tuning
+        test_df: Test DataFrame for final evaluation
+        target_column: Name of target column
+        skip_lstm: Skip LSTM if TensorFlow unavailable
+        save_dir: Directory to save results
+        
+    Returns:
+        Dictionary with all comparison results
+    """
+    print("\n" + "=" * 70)
+    print("  🔬 COMPREHENSIVE MODEL COMPARISON FRAMEWORK")
+    print("=" * 70)
+    
+    # Create save directory
+    save_path = Path(save_dir)
+    save_path.mkdir(parents=True, exist_ok=True)
+    
+    # Find target column
+    target_col = None
+    for col in [target_column, 'pm25', 'PM25', 'value', 'value_raw']:
+        if col in train_df.columns:
+            target_col = col
+            break
+    
+    if target_col is None:
+        raise ValueError(f"Target column not found. Available: {train_df.columns.tolist()}")
+    
+    # Prepare data
+    drop_cols = [target_col, 'timestamp', 'location', 'city', 'location_id', 'parameter', 'unit']
+    X_train = train_df.drop(columns=[c for c in drop_cols if c in train_df.columns])
+    y_train = train_df[target_col]
+    
+    X_val = val_df.drop(columns=[c for c in drop_cols if c in val_df.columns])
+    y_val = val_df[target_col]
+    
+    X_test = test_df.drop(columns=[c for c in drop_cols if c in test_df.columns])
+    y_test = test_df[target_col]
+    
+    results = {}
+    predictions = {}
+    models_trained = {}
+    
+    print(f"\n📊 Data Summary:")
+    print(f"   Training:   {len(train_df)} samples")
+    print(f"   Validation: {len(val_df)} samples")
+    print(f"   Testing:    {len(test_df)} samples")
+    print(f"   Features:   {len(X_train.columns)}")
+    
+    # =========================================================================
+    # 1. PERSISTENCE BASELINE
+    # =========================================================================
+    print("\n" + "-" * 50)
+    print("📈 [1/6] Persistence Baseline")
+    print("-" * 50)
+    
+    try:
+        start_time = time.time()
+        persistence = PersistenceModel()
+        persistence.fit(y_train)
+        training_time = time.time() - start_time
+        
+        # Generate predictions
+        start_inf = time.time()
+        y_pred_test = persistence._generate_aligned_predictions(len(y_test))
+        inference_time = (time.time() - start_inf) * 1000
+        
+        # Metrics
+        rmse = np.sqrt(mean_squared_error(y_test, y_pred_test))
+        mae = mean_absolute_error(y_test, y_pred_test)
+        y_test_safe = np.where(y_test == 0, 1e-10, y_test)
+        mape = np.mean(np.abs((y_test.values - y_pred_test) / y_test_safe.values)) * 100
+        r2 = r2_score(y_test, y_pred_test)
+        
+        horizon_metrics = calculate_horizon_metrics(y_test.values, y_pred_test)
+        
+        results['Persistence'] = {
+            'rmse': round(rmse, 4),
+            'mae': round(mae, 4),
+            'mape': round(mape, 2),
+            'r2': round(r2, 4),
+            **horizon_metrics,
+            'training_time_sec': round(training_time, 4),
+            'inference_time_ms': round(inference_time, 4),
+            'model_size_mb': 0.001,
+            'interpretability': 10,
+            'type': 'Baseline'
+        }
+        predictions['Persistence'] = y_pred_test
+        models_trained['Persistence'] = persistence
+        print(f"   ✅ RMSE: {rmse:.2f}, MAE: {mae:.2f}, R²: {r2:.4f}")
+        
+    except Exception as e:
+        print(f"   ❌ Failed: {e}")
+        results['Persistence'] = {'error': str(e)}
+    
+    # =========================================================================
+    # 2. MOVING AVERAGE BASELINE
+    # =========================================================================
+    print("\n" + "-" * 50)
+    print("📈 [2/6] Moving Average Baseline")
+    print("-" * 50)
+    
+    try:
+        start_time = time.time()
+        ma_model = MovingAverageModel(window=24)
+        ma_model.fit(y_train)
+        training_time = time.time() - start_time
+        
+        start_inf = time.time()
+        y_pred_test = ma_model._generate_aligned_predictions(len(y_test))
+        inference_time = (time.time() - start_inf) * 1000
+        
+        rmse = np.sqrt(mean_squared_error(y_test, y_pred_test))
+        mae = mean_absolute_error(y_test, y_pred_test)
+        y_test_safe = np.where(y_test == 0, 1e-10, y_test)
+        mape = np.mean(np.abs((y_test.values - y_pred_test) / y_test_safe.values)) * 100
+        r2 = r2_score(y_test, y_pred_test)
+        
+        horizon_metrics = calculate_horizon_metrics(y_test.values, y_pred_test)
+        
+        results['Moving Average'] = {
+            'rmse': round(rmse, 4),
+            'mae': round(mae, 4),
+            'mape': round(mape, 2),
+            'r2': round(r2, 4),
+            **horizon_metrics,
+            'training_time_sec': round(training_time, 4),
+            'inference_time_ms': round(inference_time, 4),
+            'model_size_mb': 0.001,
+            'interpretability': 9,
+            'type': 'Baseline'
+        }
+        predictions['Moving Average'] = y_pred_test
+        models_trained['Moving Average'] = ma_model
+        print(f"   ✅ RMSE: {rmse:.2f}, MAE: {mae:.2f}, R²: {r2:.4f}")
+        
+    except Exception as e:
+        print(f"   ❌ Failed: {e}")
+        results['Moving Average'] = {'error': str(e)}
+    
+    # =========================================================================
+    # 3. SARIMA
+    # =========================================================================
+    print("\n" + "-" * 50)
+    print("📈 [3/6] SARIMA (Statistical)")
+    print("-" * 50)
+    
+    try:
+        start_time = time.time()
+        sarima = SARIMAForecaster(seasonal_period=24)
+        
+        # Use auto_fit for best parameters (limit search for speed)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            sarima.auto_fit(y_train, max_p=2, max_q=2, max_P=1, max_Q=1, suppress_warnings=True)
+        training_time = time.time() - start_time
+        
+        start_inf = time.time()
+        eval_results = sarima.evaluate(y_test)
+        y_pred_test = eval_results.get('predictions', np.full(len(y_test), y_train.mean()))
+        inference_time = (time.time() - start_inf) * 1000
+        
+        rmse = eval_results.get('rmse', np.sqrt(mean_squared_error(y_test, y_pred_test)))
+        mae = eval_results.get('mae', mean_absolute_error(y_test, y_pred_test))
+        y_test_safe = np.where(y_test == 0, 1e-10, y_test)
+        mape = np.mean(np.abs((y_test.values - y_pred_test[:len(y_test)]) / y_test_safe.values)) * 100
+        r2 = r2_score(y_test, y_pred_test[:len(y_test)])
+        
+        horizon_metrics = calculate_horizon_metrics(y_test.values, y_pred_test)
+        model_size = get_model_size_mb(sarima)
+        
+        results['SARIMA'] = {
+            'rmse': round(rmse, 4),
+            'mae': round(mae, 4),
+            'mape': round(mape, 2),
+            'r2': round(r2, 4),
+            **horizon_metrics,
+            'training_time_sec': round(training_time, 4),
+            'inference_time_ms': round(inference_time, 4),
+            'model_size_mb': round(model_size, 4),
+            'interpretability': 7,
+            'type': 'Statistical'
+        }
+        predictions['SARIMA'] = y_pred_test[:len(y_test)]
+        models_trained['SARIMA'] = sarima
+        print(f"   ✅ RMSE: {rmse:.2f}, MAE: {mae:.2f}, R²: {r2:.4f}")
+        
+    except Exception as e:
+        print(f"   ❌ Failed: {e}")
+        results['SARIMA'] = {'error': str(e)}
+    
+    # =========================================================================
+    # 4. XGBOOST
+    # =========================================================================
+    print("\n" + "-" * 50)
+    print("📈 [4/6] XGBoost (Machine Learning)")
+    print("-" * 50)
+    
+    try:
+        start_time = time.time()
+        xgb_model = XGBoostForecaster()
+        xgb_model.train(X_train, y_train)
+        training_time = time.time() - start_time
+        
+        start_inf = time.time()
+        y_pred_test = xgb_model.predict(X_test)
+        inference_time = (time.time() - start_inf) * 1000
+        
+        rmse = np.sqrt(mean_squared_error(y_test, y_pred_test))
+        mae = mean_absolute_error(y_test, y_pred_test)
+        y_test_safe = np.where(y_test == 0, 1e-10, y_test)
+        mape = np.mean(np.abs((y_test.values - y_pred_test) / y_test_safe.values)) * 100
+        r2 = r2_score(y_test, y_pred_test)
+        
+        horizon_metrics = calculate_horizon_metrics(y_test.values, y_pred_test)
+        model_size = get_model_size_mb(xgb_model)
+        
+        results['XGBoost'] = {
+            'rmse': round(rmse, 4),
+            'mae': round(mae, 4),
+            'mape': round(mape, 2),
+            'r2': round(r2, 4),
+            **horizon_metrics,
+            'training_time_sec': round(training_time, 4),
+            'inference_time_ms': round(inference_time, 4),
+            'model_size_mb': round(model_size, 4),
+            'interpretability': 5,
+            'type': 'Machine Learning'
+        }
+        predictions['XGBoost'] = y_pred_test
+        models_trained['XGBoost'] = xgb_model
+        print(f"   ✅ RMSE: {rmse:.2f}, MAE: {mae:.2f}, R²: {r2:.4f}")
+        
+    except Exception as e:
+        print(f"   ❌ Failed: {e}")
+        results['XGBoost'] = {'error': str(e)}
+    
+    # =========================================================================
+    # 5. RANDOM FOREST
+    # =========================================================================
+    print("\n" + "-" * 50)
+    print("📈 [5/6] Random Forest (Machine Learning)")
+    print("-" * 50)
+    
+    try:
+        start_time = time.time()
+        rf_model = RandomForestForecaster()
+        rf_model.train(X_train, y_train)
+        training_time = time.time() - start_time
+        
+        start_inf = time.time()
+        y_pred_test = rf_model.predict(X_test)
+        inference_time = (time.time() - start_inf) * 1000
+        
+        rmse = np.sqrt(mean_squared_error(y_test, y_pred_test))
+        mae = mean_absolute_error(y_test, y_pred_test)
+        y_test_safe = np.where(y_test == 0, 1e-10, y_test)
+        mape = np.mean(np.abs((y_test.values - y_pred_test) / y_test_safe.values)) * 100
+        r2 = r2_score(y_test, y_pred_test)
+        
+        horizon_metrics = calculate_horizon_metrics(y_test.values, y_pred_test)
+        model_size = get_model_size_mb(rf_model)
+        
+        results['Random Forest'] = {
+            'rmse': round(rmse, 4),
+            'mae': round(mae, 4),
+            'mape': round(mape, 2),
+            'r2': round(r2, 4),
+            **horizon_metrics,
+            'training_time_sec': round(training_time, 4),
+            'inference_time_ms': round(inference_time, 4),
+            'model_size_mb': round(model_size, 4),
+            'interpretability': 5,
+            'type': 'Machine Learning'
+        }
+        predictions['Random Forest'] = y_pred_test
+        models_trained['Random Forest'] = rf_model
+        print(f"   ✅ RMSE: {rmse:.2f}, MAE: {mae:.2f}, R²: {r2:.4f}")
+        
+    except Exception as e:
+        print(f"   ❌ Failed: {e}")
+        results['Random Forest'] = {'error': str(e)}
+    
+    # =========================================================================
+    # 6. LSTM
+    # =========================================================================
+    print("\n" + "-" * 50)
+    print("📈 [6/6] LSTM (Deep Learning)")
+    print("-" * 50)
+    
+    if skip_lstm:
+        print("   ⏭️ Skipped (skip_lstm=True)")
+        results['LSTM'] = {'skipped': True}
+    else:
+        try:
+            lstm = LSTMForecaster(sequence_length=24, forecast_horizon=6)
+            
+            start_time = time.time()
+            X_lstm, y_lstm = lstm.prepare_data(train_df, target_column=target_col)
+            X_val_lstm, y_val_lstm = lstm.prepare_data(val_df, target_column=target_col)
+            
+            lstm.build_model(n_features=X_lstm.shape[2], units=64, dropout=0.2)
+            lstm.train(X_lstm, y_lstm, X_val_lstm, y_val_lstm, epochs=30, batch_size=32, verbose=0)
+            training_time = time.time() - start_time
+            
+            X_test_lstm, y_test_lstm = lstm.prepare_data(test_df, target_column=target_col)
+            
+            start_inf = time.time()
+            y_pred_lstm = lstm.predict(X_test_lstm)
+            inference_time = (time.time() - start_inf) * 1000
+            
+            # Flatten predictions for comparison
+            y_pred_test = y_pred_lstm[:, 0] if len(y_pred_lstm.shape) > 1 else y_pred_lstm
+            y_test_flat = y_test_lstm[:, 0] if len(y_test_lstm.shape) > 1 else y_test_lstm
+            
+            rmse = np.sqrt(mean_squared_error(y_test_flat, y_pred_test))
+            mae = mean_absolute_error(y_test_flat, y_pred_test)
+            y_safe = np.where(y_test_flat == 0, 1e-10, y_test_flat)
+            mape = np.mean(np.abs((y_test_flat - y_pred_test) / y_safe)) * 100
+            r2 = r2_score(y_test_flat, y_pred_test)
+            
+            horizon_metrics = calculate_horizon_metrics(y_test_flat, y_pred_test)
+            model_size = get_model_size_mb(lstm)
+            
+            results['LSTM'] = {
+                'rmse': round(rmse, 4),
+                'mae': round(mae, 4),
+                'mape': round(mape, 2),
+                'r2': round(r2, 4),
+                **horizon_metrics,
+                'training_time_sec': round(training_time, 4),
+                'inference_time_ms': round(inference_time, 4),
+                'model_size_mb': round(model_size, 4),
+                'interpretability': 2,
+                'type': 'Deep Learning'
+            }
+            predictions['LSTM'] = y_pred_test
+            models_trained['LSTM'] = lstm
+            print(f"   ✅ RMSE: {rmse:.2f}, MAE: {mae:.2f}, R²: {r2:.4f}")
+            
+        except Exception as e:
+            print(f"   ❌ Failed: {e}")
+            results['LSTM'] = {'error': str(e)}
+    
+    # =========================================================================
+    # CREATE COMPARISON VISUALIZATIONS
+    # =========================================================================
+    print("\n" + "=" * 50)
+    print("📊 Generating Visualizations...")
+    print("=" * 50)
+    
+    try:
+        create_comparison_visualizations(results, predictions, y_test, save_dir)
+        print("   ✅ Comparison plots saved")
+    except Exception as e:
+        print(f"   ⚠️ Visualization failed: {e}")
+    
+    # =========================================================================
+    # SAVE RESULTS
+    # =========================================================================
+    print("\n📁 Saving Results...")
+    
+    # 1. Model comparison CSV
+    comparison_df = pd.DataFrame(results).T
+    comparison_df.to_csv(save_path / 'model_comparison.csv')
+    print(f"   ✅ Saved: {save_path / 'model_comparison.csv'}")
+    
+    # 2. Generate recommendation
+    recommendation = generate_model_recommendation(results)
+    with open(save_path / 'best_model_recommendation.txt', 'w') as f:
+        f.write(recommendation)
+    print(f"   ✅ Saved: {save_path / 'best_model_recommendation.txt'}")
+    
+    # 3. Generate markdown report
+    report = generate_comparison_report(results, predictions, y_test, save_dir)
+    with open(save_path / 'MODEL_COMPARISON_REPORT.md', 'w') as f:
+        f.write(report)
+    print(f"   ✅ Saved: {save_path / 'MODEL_COMPARISON_REPORT.md'}")
+    
+    # =========================================================================
+    # PRINT SUMMARY
+    # =========================================================================
+    print("\n" + "=" * 70)
+    print("  📋 MODEL COMPARISON SUMMARY")
+    print("=" * 70)
+    
+    # Sort by RMSE
+    valid_results = {k: v for k, v in results.items() if 'rmse' in v}
+    sorted_models = sorted(valid_results.items(), key=lambda x: x[1]['rmse'])
+    
+    print(f"\n{'Model':<20} {'RMSE':>10} {'MAE':>10} {'MAPE':>10} {'R²':>10} {'Time(s)':>10}")
+    print("-" * 70)
+    for model, metrics in sorted_models:
+        print(f"{model:<20} {metrics['rmse']:>10.2f} {metrics['mae']:>10.2f} "
+              f"{metrics['mape']:>10.1f}% {metrics['r2']:>10.4f} "
+              f"{metrics['training_time_sec']:>10.2f}")
+    
+    print("-" * 70)
+    best_model = sorted_models[0][0] if sorted_models else "N/A"
+    print(f"\n🏆 BEST MODEL: {best_model}")
+    print("=" * 70)
+    
+    return {
+        'results': results,
+        'predictions': predictions,
+        'models': models_trained,
+        'best_model': best_model,
+        'comparison_df': comparison_df
+    }
+
+
+def create_comparison_visualizations(
+    results: Dict,
+    predictions: Dict,
+    y_test: pd.Series,
+    save_dir: str = 'models'
+) -> None:
+    """Create all comparison visualizations."""
+    try:
+        import matplotlib.pyplot as plt
+        import matplotlib.patches as mpatches
+    except ImportError:
+        logger.warning("matplotlib not available")
+        return
+    
+    save_path = Path(save_dir)
+    valid_results = {k: v for k, v in results.items() if 'rmse' in v}
+    
+    if not valid_results:
+        return
+    
+    # Create figure with subplots
+    fig = plt.figure(figsize=(20, 16))
+    
+    # Color palette
+    colors = ['#3498db', '#e74c3c', '#2ecc71', '#9b59b6', '#f39c12', '#1abc9c']
+    model_colors = {name: colors[i % len(colors)] for i, name in enumerate(valid_results.keys())}
+    
+    # 1. RMSE Bar Chart
+    ax1 = fig.add_subplot(2, 3, 1)
+    models = list(valid_results.keys())
+    rmse_values = [valid_results[m]['rmse'] for m in models]
+    bars = ax1.bar(models, rmse_values, color=[model_colors[m] for m in models], edgecolor='white', linewidth=1.5)
+    ax1.set_ylabel('RMSE (µg/m³)', fontsize=12)
+    ax1.set_title('📊 RMSE by Model', fontsize=14, fontweight='bold')
+    ax1.tick_params(axis='x', rotation=45)
+    for bar, val in zip(bars, rmse_values):
+        ax1.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.5, 
+                f'{val:.1f}', ha='center', va='bottom', fontsize=10)
+    ax1.grid(axis='y', alpha=0.3)
+    
+    # 2. Radar Chart
+    ax2 = fig.add_subplot(2, 3, 2, polar=True)
+    categories = ['Accuracy', 'Speed', 'Interpretability', 'Compactness']
+    
+    # Normalize metrics for radar
+    for i, (name, m) in enumerate(valid_results.items()):
+        max_rmse = max(v['rmse'] for v in valid_results.values())
+        max_time = max(v['training_time_sec'] for v in valid_results.values()) + 0.001
+        max_size = max(v.get('model_size_mb', 0.001) for v in valid_results.values()) + 0.001
+        
+        accuracy = max(0, 1 - m['rmse'] / max_rmse) * 10
+        speed = max(0, 1 - m['training_time_sec'] / max_time) * 10
+        interpretability = m.get('interpretability', 5)
+        compactness = max(0, 1 - m.get('model_size_mb', 0.001) / max_size) * 10
+        
+        values = [accuracy, speed, interpretability, compactness]
+        values += values[:1]  # Close the polygon
+        
+        angles = [n / float(len(categories)) * 2 * np.pi for n in range(len(categories))]
+        angles += angles[:1]
+        
+        ax2.plot(angles, values, 'o-', linewidth=2, label=name, color=model_colors[name])
+        ax2.fill(angles, values, alpha=0.1, color=model_colors[name])
+    
+    ax2.set_xticks([n / float(len(categories)) * 2 * np.pi for n in range(len(categories))])
+    ax2.set_xticklabels(categories)
+    ax2.set_title('🎯 Multi-Dimensional Comparison', fontsize=14, fontweight='bold', pad=20)
+    ax2.legend(loc='upper right', bbox_to_anchor=(1.3, 1.0))
+    
+    # 3. Prediction Timeline
+    ax3 = fig.add_subplot(2, 3, 3)
+    x = range(min(100, len(y_test)))
+    ax3.plot(x, y_test.values[:len(x)], 'k-', linewidth=2.5, label='Actual', alpha=0.8)
+    for name, preds in predictions.items():
+        if name in valid_results:
+            ax3.plot(x, preds[:len(x)], '--', linewidth=1.5, 
+                    label=name, color=model_colors[name], alpha=0.7)
+    ax3.set_xlabel('Time (hours)', fontsize=12)
+    ax3.set_ylabel('PM2.5 (µg/m³)', fontsize=12)
+    ax3.set_title('📈 Predictions vs Actual', fontsize=14, fontweight='bold')
+    ax3.legend(loc='upper right', fontsize=9)
+    ax3.grid(True, alpha=0.3)
+    
+    # 4. Error Distribution Box Plots
+    ax4 = fig.add_subplot(2, 3, 4)
+    errors_data = []
+    labels = []
+    for name, preds in predictions.items():
+        if name in valid_results:
+            errors = y_test.values[:len(preds)] - preds[:len(y_test)]
+            errors_data.append(errors)
+            labels.append(name)
+    
+    bp = ax4.boxplot(errors_data, labels=labels, patch_artist=True)
+    for patch, name in zip(bp['boxes'], labels):
+        patch.set_facecolor(model_colors[name])
+        patch.set_alpha(0.6)
+    ax4.axhline(y=0, color='red', linestyle='--', alpha=0.5)
+    ax4.set_ylabel('Error (Actual - Predicted)', fontsize=12)
+    ax4.set_title('📦 Error Distribution', fontsize=14, fontweight='bold')
+    ax4.tick_params(axis='x', rotation=45)
+    ax4.grid(axis='y', alpha=0.3)
+    
+    # 5. Horizon Degradation
+    ax5 = fig.add_subplot(2, 3, 5)
+    horizons = [1, 3, 6]
+    for name, m in valid_results.items():
+        rmse_horizons = [m.get(f'rmse_{h}h', np.nan) for h in horizons]
+        if not all(np.isnan(rmse_horizons)):
+            ax5.plot(horizons, rmse_horizons, 'o-', linewidth=2, 
+                    label=name, color=model_colors[name], markersize=8)
+    ax5.set_xlabel('Forecast Horizon (hours)', fontsize=12)
+    ax5.set_ylabel('RMSE', fontsize=12)
+    ax5.set_title('⏱️ Accuracy vs Forecast Horizon', fontsize=14, fontweight='bold')
+    ax5.legend(loc='upper left', fontsize=9)
+    ax5.grid(True, alpha=0.3)
+    ax5.set_xticks(horizons)
+    
+    # 6. Training Time vs Accuracy Trade-off
+    ax6 = fig.add_subplot(2, 3, 6)
+    for name, m in valid_results.items():
+        ax6.scatter(m['training_time_sec'], m['rmse'], 
+                   s=200, label=name, color=model_colors[name], 
+                   edgecolors='white', linewidth=2, alpha=0.8)
+        ax6.annotate(name, (m['training_time_sec'], m['rmse']), 
+                    textcoords="offset points", xytext=(0, 10), 
+                    ha='center', fontsize=9)
+    ax6.set_xlabel('Training Time (seconds)', fontsize=12)
+    ax6.set_ylabel('RMSE', fontsize=12)
+    ax6.set_title('⚖️ Speed vs Accuracy Trade-off', fontsize=14, fontweight='bold')
+    ax6.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig(save_path / 'comparison_plots.png', dpi=150, bbox_inches='tight', 
+                facecolor='white', edgecolor='none')
+    plt.close()
+
+
+def generate_model_recommendation(results: Dict) -> str:
+    """Generate written recommendation for best model."""
+    valid_results = {k: v for k, v in results.items() if 'rmse' in v}
+    
+    if not valid_results:
+        return "No valid models to compare."
+    
+    # Find best by different criteria
+    best_accuracy = min(valid_results.items(), key=lambda x: x[1]['rmse'])
+    best_speed = min(valid_results.items(), key=lambda x: x[1]['training_time_sec'])
+    best_interpretable = max(valid_results.items(), key=lambda x: x[1].get('interpretability', 0))
+    
+    recommendation = f"""
+================================================================================
+                    MODEL SELECTION RECOMMENDATION
+================================================================================
+
+Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+
+ANALYSIS SUMMARY
+--------------------------------------------------------------------------------
+
+📊 BEST BY ACCURACY:     {best_accuracy[0]}
+   - RMSE: {best_accuracy[1]['rmse']:.2f} µg/m³
+   - MAE:  {best_accuracy[1]['mae']:.2f} µg/m³
+   - R²:   {best_accuracy[1]['r2']:.4f}
+
+⚡ BEST BY SPEED:        {best_speed[0]}
+   - Training Time: {best_speed[1]['training_time_sec']:.2f} seconds
+   - Inference Time: {best_speed[1]['inference_time_ms']:.2f} ms
+
+📖 BEST INTERPRETABLE:   {best_interpretable[0]}
+   - Interpretability Score: {best_interpretable[1].get('interpretability', 'N/A')}/10
+
+PRODUCTION RECOMMENDATION
+--------------------------------------------------------------------------------
+
+🏆 RECOMMENDED MODEL: {best_accuracy[0]}
+
+JUSTIFICATION:
+"""
+    
+    model_name = best_accuracy[0]
+    metrics = best_accuracy[1]
+    
+    if model_name == 'XGBoost':
+        recommendation += """
+XGBoost is recommended for production deployment because:
+1. ✅ Best balance of accuracy and training speed
+2. ✅ Handles missing values natively
+3. ✅ Provides feature importance for explainability
+4. ✅ Robust to overfitting with regularization
+5. ✅ Well-supported and production-ready
+
+"""
+    elif model_name == 'Random Forest':
+        recommendation += """
+Random Forest is recommended for production deployment because:
+1. ✅ Excellent accuracy with ensemble averaging
+2. ✅ Inherently resistant to overfitting
+3. ✅ Provides feature importance rankings
+4. ✅ No extensive hyperparameter tuning needed
+5. ✅ Handles non-linear relationships well
+
+"""
+    elif model_name == 'LSTM':
+        recommendation += """
+LSTM is recommended for production deployment because:
+1. ✅ Captures long-term temporal dependencies
+2. ✅ Best accuracy for complex patterns
+3. ⚠️  Requires more data and training time
+4. ⚠️  Less interpretable than ML models
+5. ✅ State-of-the-art for sequence prediction
+
+"""
+    elif model_name in ['Persistence', 'Moving Average']:
+        recommendation += f"""
+Note: {model_name} performed best, but this baseline model is not recommended
+for production. Consider:
+1. ⚠️ Gathering more training data
+2. ⚠️ Feature engineering improvements
+3. ⚠️ Hyperparameter tuning for ML models
+
+"""
+    else:
+        recommendation += f"""
+{model_name} showed the best performance in this comparison.
+Deploy with appropriate monitoring and periodic retraining.
+
+"""
+    
+    recommendation += f"""
+DEPLOYMENT CONSIDERATIONS
+--------------------------------------------------------------------------------
+• Model Size: {metrics.get('model_size_mb', 'N/A')} MB
+• Inference Time: {metrics.get('inference_time_ms', 'N/A')} ms per prediction
+• Retraining Frequency: Weekly recommended
+• Monitoring: Track RMSE drift over time
+
+================================================================================
+"""
+    
+    return recommendation
+
+
+def generate_comparison_report(
+    results: Dict,
+    predictions: Dict,
+    y_test: pd.Series,
+    save_dir: str = 'models'
+) -> str:
+    """Generate comprehensive markdown report."""
+    valid_results = {k: v for k, v in results.items() if 'rmse' in v}
+    sorted_models = sorted(valid_results.items(), key=lambda x: x[1]['rmse'])
+    
+    best_model = sorted_models[0][0] if sorted_models else "N/A"
+    best_rmse = sorted_models[0][1]['rmse'] if sorted_models else 0
+    
+    report = f"""# 📊 Model Comparison Report
+
+**Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+
+---
+
+## 🎯 Problem Statement
+
+**Objective:** Predict PM2.5 air quality levels with a 6-hour forecast horizon.
+
+**Dataset:**
+- Test samples: {len(y_test)}
+- Target variable: PM2.5 concentration (µg/m³)
+
+---
+
+## 🔬 Models Tested
+
+| # | Model | Type | Description |
+|---|-------|------|-------------|
+| 1 | Persistence | Baseline | Predicts current value for all future hours |
+| 2 | Moving Average | Baseline | Uses 24-hour rolling average |
+| 3 | SARIMA | Statistical | Seasonal ARIMA with auto-tuned parameters |
+| 4 | XGBoost | Machine Learning | Gradient boosted decision trees |
+| 5 | Random Forest | Machine Learning | Ensemble of decision trees |
+| 6 | LSTM | Deep Learning | Long Short-Term Memory neural network |
+
+---
+
+## 📈 Results Summary
+
+### Performance Metrics
+
+| Model | RMSE | MAE | MAPE | R² | Training Time |
+|-------|------|-----|------|-------|---------------|
+"""
+    
+    for name, m in sorted_models:
+        report += f"| {name} | {m['rmse']:.2f} | {m['mae']:.2f} | {m['mape']:.1f}% | {m['r2']:.4f} | {m['training_time_sec']:.2f}s |\n"
+    
+    report += f"""
+
+### Horizon-Specific Performance
+
+| Model | 1h RMSE | 3h RMSE | 6h RMSE |
+|-------|---------|---------|---------|
+"""
+    
+    for name, m in sorted_models:
+        report += f"| {name} | {m.get('rmse_1h', 'N/A')} | {m.get('rmse_3h', 'N/A')} | {m.get('rmse_6h', 'N/A')} |\n"
+    
+    report += f"""
+
+---
+
+## 🏆 Best Model Selection
+
+### Winner: **{best_model}**
+
+| Metric | Value |
+|--------|-------|
+| RMSE | {best_rmse:.2f} µg/m³ |
+| MAE | {sorted_models[0][1]['mae']:.2f} µg/m³ |
+| R² | {sorted_models[0][1]['r2']:.4f} |
+| Training Time | {sorted_models[0][1]['training_time_sec']:.2f}s |
+
+---
+
+## 📊 Visualizations
+
+### Comparison Plots
+![Model Comparison](comparison_plots.png)
+
+The visualization includes:
+1. **RMSE Bar Chart** - Overall accuracy comparison
+2. **Radar Chart** - Multi-dimensional (accuracy, speed, interpretability, size)
+3. **Prediction Timeline** - All models vs actual values
+4. **Error Distribution** - Box plots of prediction errors
+5. **Horizon Degradation** - How accuracy decreases with forecast horizon
+6. **Speed vs Accuracy** - Trade-off analysis
+
+---
+
+## 💡 Recommendations
+
+### For Production Deployment
+- **Recommended:** {best_model}
+- **Backup:** {sorted_models[1][0] if len(sorted_models) > 1 else 'N/A'}
+
+### For Real-time Applications
+- Consider inference time requirements
+- XGBoost and Random Forest offer fast predictions
+
+### For Maximum Accuracy
+- Ensemble methods (combining predictions) may improve results further
+
+---
+
+## 📁 Output Files
+
+| File | Description |
+|------|-------------|
+| `model_comparison.csv` | Complete metrics table |
+| `comparison_plots.png` | All visualizations |
+| `best_model_recommendation.txt` | Detailed recommendation |
+| `MODEL_COMPARISON_REPORT.md` | This report |
+
+---
+
+*Report generated by AeroGuard Model Comparison Framework*
+"""
+    
+    return report
+
+
+# =============================================================================
+# ENSEMBLE FORECASTER
+# =============================================================================
+
+class EnsembleForecaster:
+    """
+    Ensemble forecaster combining multiple models.
+    
+    Strategies:
+    - Simple averaging
+    - Weighted averaging (based on validation performance)
+    - Stacking (meta-model combines base predictions)
+    """
+    
+    def __init__(self):
+        self.models = {}
+        self.weights = {}
+        self.meta_model = None
+        self.is_fitted = False
+        self.strategy = 'weighted'
+    
+    def add_model(self, name: str, model: Any, weight: Optional[float] = None) -> None:
+        """
+        Add a model to the ensemble.
+        
+        Args:
+            name: Model identifier
+            model: Trained model with predict() method
+            weight: Optional weight (used in weighted averaging)
+        """
+        self.models[name] = model
+        if weight is not None:
+            self.weights[name] = weight
+        logger.info(f"Added model '{name}' to ensemble")
+    
+    def fit_ensemble(
+        self,
+        X_train: pd.DataFrame,
+        y_train: pd.Series,
+        X_val: Optional[pd.DataFrame] = None,
+        y_val: Optional[pd.Series] = None
+    ) -> Dict:
+        """
+        Fit the ensemble (optimizes weights if validation data provided).
+        
+        Args:
+            X_train: Training features
+            y_train: Training targets  
+            X_val: Validation features (for weight optimization)
+            y_val: Validation targets
+            
+        Returns:
+            Dictionary with fitting results
+        """
+        if not self.models:
+            raise ValueError("No models added to ensemble. Use add_model() first.")
+        
+        # If validation data provided, optimize weights
+        if X_val is not None and y_val is not None:
+            self.optimize_weights(X_val, y_val)
+        else:
+            # Equal weights
+            n_models = len(self.models)
+            for name in self.models:
+                self.weights[name] = 1.0 / n_models
+        
+        # Fit stacking meta-model
+        try:
+            base_predictions = self._get_base_predictions(X_train)
+            self.meta_model = Ridge(alpha=1.0)
+            self.meta_model.fit(base_predictions, y_train)
+            logger.info("Meta-model fitted for stacking")
+        except Exception as e:
+            logger.warning(f"Could not fit meta-model: {e}")
+            self.meta_model = None
+        
+        self.is_fitted = True
+        
+        return {
+            'n_models': len(self.models),
+            'weights': self.weights,
+            'has_meta_model': self.meta_model is not None
+        }
+    
+    def _get_base_predictions(self, X: pd.DataFrame) -> np.ndarray:
+        """Get predictions from all base models."""
+        predictions = []
+        for name, model in self.models.items():
+            try:
+                if hasattr(model, 'predict'):
+                    pred = model.predict(X)
+                    if isinstance(pred, pd.Series):
+                        pred = pred.values
+                    predictions.append(pred)
+                elif hasattr(model, '_generate_aligned_predictions'):
+                    pred = model._generate_aligned_predictions(len(X))
+                    predictions.append(pred)
+            except Exception as e:
+                logger.warning(f"Model {name} prediction failed: {e}")
+                predictions.append(np.zeros(len(X)))
+        
+        return np.column_stack(predictions)
+    
+    def predict_ensemble(
+        self,
+        X: pd.DataFrame,
+        strategy: Optional[str] = None
+    ) -> np.ndarray:
+        """
+        Generate ensemble predictions.
+        
+        Args:
+            X: Input features
+            strategy: 'simple', 'weighted', or 'stacking'
+            
+        Returns:
+            Array of predictions
+        """
+        strategy = strategy or self.strategy
+        
+        base_preds = self._get_base_predictions(X)
+        
+        if strategy == 'simple':
+            return np.mean(base_preds, axis=1)
+        
+        elif strategy == 'weighted':
+            weights = np.array([self.weights.get(name, 1.0) for name in self.models])
+            weights = weights / weights.sum()  # Normalize
+            return np.average(base_preds, axis=1, weights=weights)
+        
+        elif strategy == 'stacking':
+            if self.meta_model is None:
+                logger.warning("Meta-model not fitted. Using weighted averaging.")
+                return self.predict_ensemble(X, strategy='weighted')
+            return self.meta_model.predict(base_preds)
+        
+        else:
+            raise ValueError(f"Unknown strategy: {strategy}")
+    
+    def optimize_weights(
+        self,
+        X_val: pd.DataFrame,
+        y_val: pd.Series
+    ) -> Dict[str, float]:
+        """
+        Optimize ensemble weights based on validation performance.
+        
+        Args:
+            X_val: Validation features
+            y_val: Validation targets
+            
+        Returns:
+            Dictionary of optimized weights
+        """
+        # Get individual model RMSE on validation set
+        rmse_scores = {}
+        for name, model in self.models.items():
+            try:
+                if hasattr(model, 'predict'):
+                    pred = model.predict(X_val)
+                elif hasattr(model, '_generate_aligned_predictions'):
+                    pred = model._generate_aligned_predictions(len(y_val))
+                else:
+                    continue
+                
+                rmse = np.sqrt(mean_squared_error(y_val, pred))
+                rmse_scores[name] = rmse
+            except Exception as e:
+                logger.warning(f"Model {name} evaluation failed: {e}")
+                rmse_scores[name] = 1000  # High penalty
+        
+        # Inverse RMSE weighting (lower RMSE = higher weight)
+        if rmse_scores:
+            inv_rmse = {name: 1.0 / (rmse + 1e-6) for name, rmse in rmse_scores.items()}
+            total = sum(inv_rmse.values())
+            self.weights = {name: val / total for name, val in inv_rmse.items()}
+        
+        logger.info(f"Optimized weights: {self.weights}")
+        return self.weights
+    
+    def evaluate(
+        self,
+        X_test: pd.DataFrame,
+        y_test: pd.Series,
+        strategy: Optional[str] = None
+    ) -> Dict:
+        """
+        Evaluate ensemble on test data.
+        
+        Args:
+            X_test: Test features
+            y_test: Test targets
+            strategy: Prediction strategy
+            
+        Returns:
+            Dictionary with metrics
+        """
+        predictions = self.predict_ensemble(X_test, strategy)
+        
+        rmse = np.sqrt(mean_squared_error(y_test, predictions))
+        mae = mean_absolute_error(y_test, predictions)
+        r2 = r2_score(y_test, predictions)
+        
+        y_safe = np.where(y_test == 0, 1e-10, y_test)
+        mape = np.mean(np.abs((y_test - predictions) / y_safe)) * 100
+        
+        return {
+            'rmse': float(rmse),
+            'mae': float(mae),
+            'mape': float(mape),
+            'r2': float(r2),
+            'strategy': strategy or self.strategy,
+            'n_models': len(self.models)
+        }
+    
+    def save_weights(self, path: str = 'models/ensemble_weights.json') -> None:
+        """Save ensemble weights to JSON."""
+        filepath = Path(path)
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+        
+        data = {
+            'weights': self.weights,
+            'model_names': list(self.models.keys()),
+            'strategy': self.strategy,
+            'saved_at': datetime.now().isoformat()
+        }
+        
+        with open(filepath, 'w') as f:
+            json.dump(data, f, indent=2)
+        
+        logger.info(f"Ensemble weights saved to {filepath}")
+    
+    def load_weights(self, path: str) -> None:
+        """Load ensemble weights from JSON."""
+        with open(path, 'r') as f:
+            data = json.load(f)
+        
+        self.weights = data.get('weights', {})
+        self.strategy = data.get('strategy', 'weighted')
+        
+        logger.info(f"Ensemble weights loaded from {path}")
+
+
+
 
 
 if __name__ == "__main__":
