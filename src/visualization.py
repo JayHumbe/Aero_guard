@@ -35,7 +35,7 @@ def _apply_theme(fig: go.Figure) -> go.Figure:
     """Apply consistent clean styling to all charts."""
     fig.update_layout(
         template="plotly_white",
-        font=dict(family="Segoe UI, sans-serif", size=12, color="#2c3e50"),
+        font=dict(family="Segoe UI, sans-serif", size=12, color="#0f172a"),
         margin=dict(l=10, r=10, t=30, b=10),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
@@ -138,10 +138,25 @@ def create_forecast_chart(
     
     # Layout adjustments
     fig.update_layout(
-        title=dict(text="Pollution Trend & Forecast", x=0.01),
-        yaxis=dict(title="PM2.5 (µg/m³)", range=[0, max(200, historical['pm25'].max()*1.2)]),
-        xaxis=dict(showgrid=False),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+        title=dict(text="Pollution Trend & Forecast", x=0.01, font=dict(color="#0f172a")),
+        yaxis=dict(
+            title=dict(text="PM2.5 (µg/m³)", font=dict(color="#0f172a")),
+            range=[0, max(200, historical['pm25'].max()*1.2)],
+            tickfont=dict(color="#0f172a"),
+            title_font=dict(color="#0f172a")
+        ),
+        xaxis=dict(
+            showgrid=False,
+            tickfont=dict(color="#0f172a"),
+            title_font=dict(color="#0f172a")
+        ),
+        legend=dict(
+            orientation="h", 
+            yanchor="bottom", y=1.02, 
+            xanchor="right", x=1,
+            font=dict(color="#0f172a")
+        ),
+        font=dict(color="#0f172a")
     )
     
     return _apply_theme(fig)
@@ -197,9 +212,11 @@ def create_risk_gauge(
     
     fig.update_layout(
         height=300, 
-        margin=dict(l=20, r=20, t=50, b=20),
+        margin=dict(l=40, r=40, t=60, b=40), # Increased margins
         paper_bgcolor="rgba(0,0,0,0)",
-        font={'family': "Segoe UI"}
+        font={'family': "Segoe UI", 'color': "#0f172a"}, 
+        xaxis={'showgrid': False, 'zeroline': False, 'visible': False},
+        yaxis={'showgrid': False, 'zeroline': False, 'visible': False}
     )
     
     return fig
@@ -245,30 +262,32 @@ def create_hourly_timeline(forecast_6h: pd.DataFrame) -> go.Figure:
         ),
         text=df['hour'],
         textposition="top center",
+        textfont=dict(color='#0f172a', size=11, weight='bold'), # Dark text for hours
         customdata=np.stack((df['pm25'], risk_labels), axis=-1),
         hovertemplate="<b>%{text}</b><br>PM2.5: %{customdata[0]:.1f}<br>Risk: %{customdata[1]}<extra></extra>",
         showlegend=False
     ))
     
-    # Add values inside blocks
+    # Add values inside blocks (keep these based on background, but bold black usually works on light colors)
     fig.add_trace(go.Scatter(
         x=df['timestamp'],
         y=[1] * len(df),
         mode='text',
         text=df['pm25'].round(0).astype(int),
-        textfont=dict(color='black', size=11, weight='bold'),
+        textfont=dict(color='black', size=11, weight='bold'), # Black text inside blocks
         hoverinfo='skip',
         showlegend=False
     ))
     
     fig.update_layout(
-        title="Hourly Forecast Risk",
+        title=dict(text="Hourly Forecast Risk", font=dict(color="#0f172a")),
         yaxis=dict(showticklabels=False, range=[0.8, 1.4], fixedrange=True),
         xaxis=dict(showgrid=False, range=[df['timestamp'].min() - timedelta(minutes=30), df['timestamp'].max() + timedelta(minutes=30)]),
         height=180,
         margin=dict(l=10, r=10, t=40, b=10),
         plot_bgcolor='rgba(0,0,0,0)',
-        paper_bgcolor='rgba(0,0,0,0)'
+        paper_bgcolor='rgba(0,0,0,0)',
+        font=dict(color="#0f172a")
     )
     
     return fig
