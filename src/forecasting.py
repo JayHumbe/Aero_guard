@@ -1,303 +1,275 @@
 """
-Forecasting Module for AeroGuard
-Implements multiple forecasting models for air quality prediction.
+XGBoost Forecasting Model for AeroGuard
+Production-ready air quality prediction with 6-hour forecast horizon.
 """
 
 import pandas as pd
 import numpy as np
-from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
-from sklearn.linear_model import LinearRegression, Ridge
-from sklearn.model_selection import train_test_split, TimeSeriesSplit
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 import xgboost as xgb
-from typing import Dict, List, Optional, Tuple, Union
-import logging
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+from typing import Dict, List, Optional, Tuple
 import pickle
 from pathlib import Path
 from datetime import datetime, timedelta
-import warnings
+import logging
 
-warnings.filterwarnings('ignore')
-
-# Configure logging
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
 
-class AirQualityForecaster:
+class XGBoostForecaster:
     """
-    Multi-model forecasting system for air quality prediction.
-    Supports various ML models and ensemble methods.
+    Production-ready XGBoost model for PM2.5 forecasting.
+    Predicts 6 hours ahead with confidence intervals.
     """
     
-    AVAILABLE_MODELS = {
-        'xgboost': xgb.XGBRegressor,
-        'random_forest': RandomForestRegressor,
-        'gradient_boosting': GradientBoostingRegressor,
-        'linear': LinearRegression,
-        'ridge': Ridge
+    # Fixed hyperparameters - no tuning needed
+    DEFAULT_PARAMS = {
+        'n_estimators': 300,
+        'max_depth': 6,
+        'learning_rate': 0.05,
+        'subsample': 0.8,
+        'colsample_bytree': 0.8,
+        'objective': 'reg:squarederror',
+        'random_state': 42,
+        'n_jobs': -1
     }
     
-    def __init__(self, model_type: str = 'xgboost', **model_params):
+    FEATURE_COLUMNS = [
+        'hour', 'day_of_week', 'is_weekend', 'is_rush_hour',
+        'pm25_lag_1h', 'pm25_lag_3h', 'pm25_lag_6h',
+        'pm25_rolling_mean_6h', 'pm25_diff_1h'
+    ]
+    
+    OPTIONAL_FEATURES = ['temperature', 'humidity', 'wind_speed', 'wind_direction']
+    
+    def __init__(self, params: Optional[Dict] = None):
         """
         Initialize the forecaster.
         
         Args:
-            model_type: Type of model to use
-            **model_params: Additional parameters for the model
+            params: Optional custom XGBoost parameters (uses defaults if None)
         """
-        self.model_type = model_type
-        self.model_params = model_params
-        self.model = self._create_model(model_type, model_params)
+        self.params = {**self.DEFAULT_PARAMS, **(params or {})}
+        self.model = None
         self.feature_names = None
-        self.metrics = {}
-        self.fitted = False
-        
-    def _create_model(self, model_type: str, params: Dict):
-        """Create a model instance."""
-        if model_type not in self.AVAILABLE_MODELS:
-            raise ValueError(f"Unknown model type: {model_type}")
-        
-        default_params = self._get_default_params(model_type)
-        default_params.update(params)
-        
-        return self.AVAILABLE_MODELS[model_type](**default_params)
+        self.is_trained = False
+        self.training_metrics = {}
     
-    def _get_default_params(self, model_type: str) -> Dict:
-        """Get default parameters for each model type."""
-        defaults = {
-            'xgboost': {
-                'n_estimators': 100,
-                'max_depth': 6,
-                'learning_rate': 0.1,
-                'random_state': 42,
-                'n_jobs': -1
-            },
-            'random_forest': {
-                'n_estimators': 100,
-                'max_depth': 10,
-                'random_state': 42,
-                'n_jobs': -1
-            },
-            'gradient_boosting': {
-                'n_estimators': 100,
-                'max_depth': 5,
-                'learning_rate': 0.1,
-                'random_state': 42
-            },
-            'linear': {},
-            'ridge': {'alpha': 1.0}
-        }
-        return defaults.get(model_type, {})
+    def _get_available_features(self, df: pd.DataFrame) -> List[str]:
+        """Get list of available features from DataFrame."""
+        available = []
+        for col in self.FEATURE_COLUMNS:
+            if col in df.columns:
+                available.append(col)
+        for col in self.OPTIONAL_FEATURES:
+            if col in df.columns:
+                available.append(col)
+        return available
     
-    def fit(
-        self, 
-        X: Union[pd.DataFrame, np.ndarray], 
-        y: Union[pd.Series, np.ndarray],
-        validation_split: float = 0.2
-    ) -> Dict:
+    def train(self, X_train: pd.DataFrame, y_train: pd.Series) -> Dict:
         """
-        Train the forecasting model.
+        Train the XGBoost model.
         
         Args:
-            X: Feature matrix
-            y: Target values
-            validation_split: Fraction of data for validation
+            X_train: Training features DataFrame
+            y_train: Training target Series
             
         Returns:
-            Dictionary of training metrics
+            Dictionary with training metrics
         """
-        # Store feature names if DataFrame
-        if isinstance(X, pd.DataFrame):
-            self.feature_names = X.columns.tolist()
-            X = X.values
+        start_time = datetime.now()
+        logger.info(f"Training XGBoost model with {len(X_train)} samples...")
         
-        if isinstance(y, pd.Series):
-            y = y.values
+        # Get available features
+        self.feature_names = self._get_available_features(X_train)
+        X = X_train[self.feature_names].copy()
         
-        # Split data
-        X_train, X_val, y_train, y_val = train_test_split(
-            X, y, test_size=validation_split, shuffle=False
-        )
+        # Handle any remaining NaN
+        X = X.fillna(X.mean())
         
-        # Train model
-        logger.info(f"Training {self.model_type} model...")
-        self.model.fit(X_train, y_train)
+        # Create and train model
+        self.model = xgb.XGBRegressor(**self.params)
+        self.model.fit(X, y_train)
         
-        # Calculate metrics
-        train_pred = self.model.predict(X_train)
-        val_pred = self.model.predict(X_val)
+        self.is_trained = True
         
-        self.metrics = {
-            'train_mae': mean_absolute_error(y_train, train_pred),
-            'train_rmse': np.sqrt(mean_squared_error(y_train, train_pred)),
-            'train_r2': r2_score(y_train, train_pred),
-            'val_mae': mean_absolute_error(y_val, val_pred),
-            'val_rmse': np.sqrt(mean_squared_error(y_val, val_pred)),
-            'val_r2': r2_score(y_val, val_pred)
+        # Calculate training metrics
+        train_pred = self.model.predict(X)
+        self.training_metrics = {
+            'rmse': np.sqrt(mean_squared_error(y_train, train_pred)),
+            'mae': mean_absolute_error(y_train, train_pred),
+            'samples': len(X_train),
+            'features': len(self.feature_names),
+            'training_time': str(datetime.now() - start_time)
         }
         
-        self.fitted = True
-        logger.info(f"Training complete. Val MAE: {self.metrics['val_mae']:.2f}")
+        logger.info(f"Training complete! RMSE: {self.training_metrics['rmse']:.2f}, MAE: {self.training_metrics['mae']:.2f}")
         
-        return self.metrics
+        return self.training_metrics
     
-    def predict(self, X: Union[pd.DataFrame, np.ndarray]) -> np.ndarray:
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
         """
-        Make predictions.
+        Make predictions on input data.
         
         Args:
-            X: Feature matrix
+            X: Features DataFrame
             
         Returns:
             Array of predictions
         """
-        if not self.fitted:
-            raise ValueError("Model must be fitted before prediction")
+        if not self.is_trained:
+            raise ValueError("Model not trained. Call train() first.")
         
-        if isinstance(X, pd.DataFrame):
-            X = X.values
+        X_pred = X[self.feature_names].copy()
+        X_pred = X_pred.fillna(X_pred.mean())
         
-        predictions = self.model.predict(X)
-        return np.clip(predictions, 0, 500)  # AQI range
+        predictions = self.model.predict(X_pred)
+        # Clip to valid PM2.5 range
+        return np.clip(predictions, 0, 999)
     
-    def forecast_horizon(
+    def predict_next_6_hours(
         self, 
-        last_known_data: pd.DataFrame,
-        horizon: int = 24,
-        feature_generator = None
-    ) -> pd.DataFrame:
-        """
-        Forecast for multiple time steps ahead.
-        
-        Args:
-            last_known_data: Last known data points
-            horizon: Number of time steps to forecast
-            feature_generator: Function to generate features for future timestamps
-            
-        Returns:
-            DataFrame with forecasted values
-        """
-        if not self.fitted:
-            raise ValueError("Model must be fitted before forecasting")
-        
-        forecasts = []
-        current_data = last_known_data.copy()
-        
-        for i in range(horizon):
-            # This is a simplified version - in production, you'd need
-            # to properly generate features for each future timestamp
-            if len(current_data) > 0:
-                X = current_data.iloc[-1:][self.feature_names].values
-                pred = self.predict(X)[0]
-            else:
-                pred = 50  # Default prediction
-            
-            forecast_time = datetime.now() + timedelta(hours=i + 1)
-            forecasts.append({
-                'timestamp': forecast_time,
-                'predicted_aqi': pred,
-                'confidence_lower': max(0, pred - 15),
-                'confidence_upper': min(500, pred + 15)
-            })
-        
-        return pd.DataFrame(forecasts)
-    
-    def cross_validate(
-        self, 
-        X: Union[pd.DataFrame, np.ndarray], 
-        y: Union[pd.Series, np.ndarray],
-        n_splits: int = 5
+        X_current: pd.DataFrame,
+        current_timestamp: Optional[datetime] = None
     ) -> Dict:
         """
-        Perform time series cross-validation.
+        Generate 6-hour ahead forecast.
         
         Args:
-            X: Feature matrix
-            y: Target values
-            n_splits: Number of CV splits
+            X_current: Current features (single row or last row used)
+            current_timestamp: Current time (defaults to now)
             
         Returns:
-            Dictionary of CV metrics
+            Dictionary with timestamps, predictions, and confidence intervals
         """
-        if isinstance(X, pd.DataFrame):
-            X = X.values
-        if isinstance(y, pd.Series):
-            y = y.values
+        if not self.is_trained:
+            raise ValueError("Model not trained. Call train() first.")
         
-        tscv = TimeSeriesSplit(n_splits=n_splits)
+        current_timestamp = current_timestamp or datetime.now()
         
-        mae_scores = []
-        rmse_scores = []
-        r2_scores = []
+        # Get current feature values
+        if len(X_current) > 1:
+            current_row = X_current.iloc[-1:].copy()
+        else:
+            current_row = X_current.copy()
         
-        for train_idx, val_idx in tscv.split(X):
-            X_train, X_val = X[train_idx], X[val_idx]
-            y_train, y_val = y[train_idx], y[val_idx]
+        predictions = []
+        timestamps = []
+        
+        # Current PM2.5 value (from lag feature)
+        current_pm25 = current_row['pm25_lag_1h'].values[0] if 'pm25_lag_1h' in current_row.columns else 50
+        
+        # Generate predictions for each hour
+        for h in range(1, 7):
+            future_time = current_timestamp + timedelta(hours=h)
+            timestamps.append(future_time)
             
-            # Create fresh model for each fold
-            model = self._create_model(self.model_type, self.model_params)
-            model.fit(X_train, y_train)
+            # Update time-based features for future hour
+            future_row = current_row.copy()
+            future_row['hour'] = future_time.hour
+            future_row['day_of_week'] = future_time.weekday()
+            future_row['is_weekend'] = 1 if future_time.weekday() >= 5 else 0
+            future_row['is_rush_hour'] = 1 if (7 <= future_time.hour <= 9) or (17 <= future_time.hour <= 20) else 0
             
-            predictions = model.predict(X_val)
+            # Update lag features based on previous predictions
+            if h == 1:
+                future_row['pm25_lag_1h'] = current_pm25
+            elif predictions:
+                future_row['pm25_lag_1h'] = predictions[-1]
             
-            mae_scores.append(mean_absolute_error(y_val, predictions))
-            rmse_scores.append(np.sqrt(mean_squared_error(y_val, predictions)))
-            r2_scores.append(r2_score(y_val, predictions))
+            if h <= 3 and 'pm25_lag_3h' in future_row.columns:
+                future_row['pm25_lag_3h'] = current_pm25
+            elif len(predictions) >= 3:
+                future_row['pm25_lag_3h'] = predictions[-3]
+            
+            # Predict
+            pred = self.predict(future_row)[0]
+            predictions.append(float(pred))
+        
+        # Simple confidence intervals (±10%)
+        predictions = np.array(predictions)
+        confidence_lower = np.clip(predictions * 0.9, 0, 999).tolist()
+        confidence_upper = np.clip(predictions * 1.1, 0, 999).tolist()
         
         return {
-            'mae_mean': np.mean(mae_scores),
-            'mae_std': np.std(mae_scores),
-            'rmse_mean': np.mean(rmse_scores),
-            'rmse_std': np.std(rmse_scores),
-            'r2_mean': np.mean(r2_scores),
-            'r2_std': np.std(r2_scores)
+            'timestamps': timestamps,
+            'predictions': predictions.tolist(),
+            'confidence_lower': confidence_lower,
+            'confidence_upper': confidence_upper,
+            'forecast_generated_at': current_timestamp.isoformat()
         }
     
-    def get_feature_importance(self) -> pd.DataFrame:
+    def evaluate(self, X_test: pd.DataFrame, y_test: pd.Series) -> Dict:
         """
-        Get feature importance from the model.
+        Evaluate model on test data.
         
+        Args:
+            X_test: Test features
+            y_test: Test targets
+            
         Returns:
-            DataFrame with feature importances
+            Dictionary with evaluation metrics
         """
-        if not self.fitted:
-            raise ValueError("Model must be fitted first")
+        predictions = self.predict(X_test)
         
-        if hasattr(self.model, 'feature_importances_'):
-            importances = self.model.feature_importances_
-        elif hasattr(self.model, 'coef_'):
-            importances = np.abs(self.model.coef_)
-        else:
-            return pd.DataFrame()
+        # Calculate metrics
+        rmse = np.sqrt(mean_squared_error(y_test, predictions))
+        mae = mean_absolute_error(y_test, predictions)
         
-        if self.feature_names:
-            df = pd.DataFrame({
-                'feature': self.feature_names,
-                'importance': importances
-            })
-        else:
-            df = pd.DataFrame({
-                'feature': [f'feature_{i}' for i in range(len(importances))],
-                'importance': importances
-            })
+        # MAPE (avoid division by zero)
+        y_test_safe = np.where(y_test == 0, 1e-10, y_test)
+        mape = np.mean(np.abs((y_test - predictions) / y_test_safe)) * 100
         
-        return df.sort_values('importance', ascending=False).reset_index(drop=True)
+        metrics = {
+            'rmse': float(rmse),
+            'mae': float(mae),
+            'mape': float(mape),
+            'samples': len(y_test)
+        }
+        
+        logger.info(f"Evaluation: RMSE={rmse:.2f}, MAE={mae:.2f}, MAPE={mape:.1f}%")
+        
+        return metrics
     
-    def save_model(self, filepath: str) -> None:
-        """Save the trained model to disk."""
-        if not self.fitted:
-            raise ValueError("Cannot save unfitted model")
+    def get_feature_importance(self, top_n: int = 10) -> pd.DataFrame:
+        """
+        Get feature importance ranking.
         
-        path = Path(filepath)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        Args:
+            top_n: Number of top features to return
+            
+        Returns:
+            DataFrame with feature names and importance scores
+        """
+        if not self.is_trained:
+            raise ValueError("Model not trained.")
+        
+        importance = self.model.feature_importances_
+        
+        df = pd.DataFrame({
+            'feature': self.feature_names,
+            'importance': importance
+        }).sort_values('importance', ascending=False)
+        
+        df['importance_pct'] = (df['importance'] / df['importance'].sum() * 100).round(2)
+        
+        return df.head(top_n).reset_index(drop=True)
+    
+    def save_model(self, path: str) -> None:
+        """Save model to pickle file."""
+        if not self.is_trained:
+            raise ValueError("No trained model to save.")
+        
+        filepath = Path(path)
+        filepath.parent.mkdir(parents=True, exist_ok=True)
         
         model_data = {
             'model': self.model,
-            'model_type': self.model_type,
-            'model_params': self.model_params,
+            'params': self.params,
             'feature_names': self.feature_names,
-            'metrics': self.metrics
+            'training_metrics': self.training_metrics,
+            'saved_at': datetime.now().isoformat()
         }
         
         with open(filepath, 'wb') as f:
@@ -306,131 +278,165 @@ class AirQualityForecaster:
         logger.info(f"Model saved to {filepath}")
     
     @classmethod
-    def load_model(cls, filepath: str) -> 'AirQualityForecaster':
-        """Load a trained model from disk."""
-        with open(filepath, 'rb') as f:
+    def load_model(cls, path: str) -> 'XGBoostForecaster':
+        """Load model from pickle file."""
+        with open(path, 'rb') as f:
             model_data = pickle.load(f)
         
-        forecaster = cls(
-            model_type=model_data['model_type'],
-            **model_data['model_params']
-        )
+        forecaster = cls(params=model_data['params'])
         forecaster.model = model_data['model']
         forecaster.feature_names = model_data['feature_names']
-        forecaster.metrics = model_data['metrics']
-        forecaster.fitted = True
+        forecaster.training_metrics = model_data['training_metrics']
+        forecaster.is_trained = True
         
+        logger.info(f"Model loaded from {path}")
         return forecaster
 
 
-class EnsembleForecaster:
+class PersistenceBaseline:
     """
-    Ensemble forecaster combining multiple models.
+    Simple persistence baseline model for comparison.
+    Predicts: forecast(t+h) = current_value
     """
     
-    def __init__(self, models: List[str] = None, weights: List[float] = None):
+    def __init__(self):
+        self.name = "Persistence Baseline"
+    
+    def predict_next_6_hours(
+        self, 
+        current_value: float,
+        current_timestamp: Optional[datetime] = None
+    ) -> Dict:
         """
-        Initialize ensemble forecaster.
+        Generate 6-hour forecast using persistence (naive) method.
         
         Args:
-            models: List of model types to use
-            weights: Weights for each model (if None, use equal weights)
+            current_value: Current PM2.5 value
+            current_timestamp: Current time
+            
+        Returns:
+            Forecast dictionary
         """
-        self.model_types = models or ['xgboost', 'random_forest', 'gradient_boosting']
-        self.weights = weights or [1.0 / len(self.model_types)] * len(self.model_types)
-        self.models = []
-        self.fitted = False
+        current_timestamp = current_timestamp or datetime.now()
+        
+        timestamps = [current_timestamp + timedelta(hours=h) for h in range(1, 7)]
+        predictions = [float(current_value)] * 6
+        
+        return {
+            'timestamps': timestamps,
+            'predictions': predictions,
+            'confidence_lower': [p * 0.85 for p in predictions],
+            'confidence_upper': [p * 1.15 for p in predictions],
+            'model': 'persistence_baseline'
+        }
     
-    def fit(self, X: pd.DataFrame, y: pd.Series) -> Dict:
-        """Train all models in the ensemble."""
-        all_metrics = {}
-        self.models = []
+    def evaluate(self, y_true: np.ndarray, y_pred_persistence: np.ndarray) -> Dict:
+        """
+        Evaluate persistence baseline.
         
-        for model_type in self.model_types:
-            logger.info(f"Training {model_type}...")
-            forecaster = AirQualityForecaster(model_type=model_type)
-            metrics = forecaster.fit(X, y)
-            self.models.append(forecaster)
-            all_metrics[model_type] = metrics
+        For fair comparison, y_pred_persistence should be y_true shifted by 1.
+        """
+        rmse = np.sqrt(mean_squared_error(y_true[1:], y_pred_persistence[:-1]))
+        mae = mean_absolute_error(y_true[1:], y_pred_persistence[:-1])
         
-        self.fitted = True
-        return all_metrics
-    
-    def predict(self, X: pd.DataFrame) -> np.ndarray:
-        """Make weighted ensemble predictions."""
-        if not self.fitted:
-            raise ValueError("Ensemble must be fitted first")
-        
-        predictions = np.zeros(len(X))
-        
-        for model, weight in zip(self.models, self.weights):
-            predictions += weight * model.predict(X)
-        
-        return np.clip(predictions, 0, 500)
+        return {
+            'rmse': float(rmse),
+            'mae': float(mae),
+            'model': 'persistence_baseline'
+        }
 
 
 def train_and_evaluate(
-    df: pd.DataFrame,
-    feature_cols: List[str],
-    target_col: str = 'aqi',
-    model_type: str = 'xgboost'
-) -> Tuple[AirQualityForecaster, Dict]:
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    target_column: str = 'pm25'
+) -> Tuple[XGBoostForecaster, Dict]:
     """
     Complete training and evaluation pipeline.
     
     Args:
-        df: Input DataFrame
-        feature_cols: List of feature column names
-        target_col: Target column name
-        model_type: Type of model to use
+        train_df: Training DataFrame with features
+        test_df: Test DataFrame with features
+        target_column: Name of target column
         
     Returns:
-        Tuple of (trained forecaster, metrics)
+        Tuple of (trained forecaster, evaluation metrics)
     """
-    X = df[feature_cols]
-    y = df[target_col]
+    # Find target column
+    target_col = None
+    for col in [target_column, 'pm25', 'PM25', 'value', 'value_raw']:
+        if col in train_df.columns:
+            target_col = col
+            break
     
-    forecaster = AirQualityForecaster(model_type=model_type)
-    metrics = forecaster.fit(X, y)
+    if target_col is None:
+        raise ValueError(f"Target column not found. Available: {train_df.columns.tolist()}")
     
-    # Also do cross-validation
-    cv_metrics = forecaster.cross_validate(X, y)
-    metrics.update({f'cv_{k}': v for k, v in cv_metrics.items()})
+    # Prepare data
+    X_train = train_df.drop(columns=[target_col, 'timestamp', 'location', 'city', 'location_id', 'parameter', 'unit'], errors='ignore')
+    y_train = train_df[target_col]
     
-    return forecaster, metrics
+    X_test = test_df.drop(columns=[target_col, 'timestamp', 'location', 'city', 'location_id', 'parameter', 'unit'], errors='ignore')
+    y_test = test_df[target_col]
+    
+    # Train model
+    forecaster = XGBoostForecaster()
+    forecaster.train(X_train, y_train)
+    
+    # Evaluate
+    xgb_metrics = forecaster.evaluate(X_test, y_test)
+    
+    # Compare with baseline
+    baseline = PersistenceBaseline()
+    baseline_metrics = baseline.evaluate(y_test.values, y_test.values)
+    
+    results = {
+        'xgboost': xgb_metrics,
+        'baseline': baseline_metrics,
+        'improvement': {
+            'rmse_reduction': f"{(1 - xgb_metrics['rmse'] / baseline_metrics['rmse']) * 100:.1f}%",
+            'mae_reduction': f"{(1 - xgb_metrics['mae'] / baseline_metrics['mae']) * 100:.1f}%"
+        }
+    }
+    
+    print("\n" + "=" * 50)
+    print("MODEL EVALUATION RESULTS")
+    print("=" * 50)
+    print(f"XGBoost:  RMSE={xgb_metrics['rmse']:.2f}, MAE={xgb_metrics['mae']:.2f}")
+    print(f"Baseline: RMSE={baseline_metrics['rmse']:.2f}, MAE={baseline_metrics['mae']:.2f}")
+    print(f"Improvement: RMSE {results['improvement']['rmse_reduction']}, MAE {results['improvement']['mae_reduction']}")
+    print("=" * 50)
+    
+    return forecaster, results
 
 
 if __name__ == "__main__":
-    # Example usage
-    from data_loader import get_data_loader
+    # Test the forecaster
+    from data_loader import OpenAQDataLoader
     from preprocessing import preprocess_pipeline
     
-    loader = get_data_loader(use_mock=True)
-    end_date = datetime.now()
-    start_date = end_date - timedelta(days=30)
+    print("Testing XGBoost Forecaster")
+    print("=" * 50)
     
-    df = loader.fetch_historical_data("Delhi", start_date, end_date)
-    processed_df, preprocessor = preprocess_pipeline(df)
+    # Load and preprocess data
+    loader = OpenAQDataLoader(cache_dir="../cache")
+    df = loader.fetch_city_measurements(city='Delhi', parameter='pm25', days=30)
     
-    # Get feature columns
-    exclude_cols = ['aqi', 'timestamp', 'city', 'date']
-    feature_cols = [c for c in processed_df.select_dtypes(include=[np.number]).columns 
-                   if c not in exclude_cols]
+    processed_df, train_df, test_df, _ = preprocess_pipeline(df)
     
-    # Remove rows with NaN (from lag features)
-    processed_df = processed_df.dropna()
+    # Train and evaluate
+    forecaster, results = train_and_evaluate(train_df, test_df)
     
-    # Train model
-    forecaster, metrics = train_and_evaluate(
-        processed_df,
-        feature_cols,
-        target_col='aqi',
-        model_type='xgboost'
-    )
+    # Show feature importance
+    print("\nTop Features:")
+    print(forecaster.get_feature_importance())
     
-    print("\nTraining Metrics:")
-    for k, v in metrics.items():
-        print(f"  {k}: {v:.4f}")
+    # Test 6-hour forecast
+    print("\n6-Hour Forecast:")
+    forecast = forecaster.predict_next_6_hours(test_df.tail(1))
+    for t, p, lo, hi in zip(forecast['timestamps'], forecast['predictions'], 
+                            forecast['confidence_lower'], forecast['confidence_upper']):
+        print(f"  {t.strftime('%H:%M')}: {p:.1f} [{lo:.1f} - {hi:.1f}]")
     
-    print("\nFeature Importance (Top 10):")
-    print(forecaster.get_feature_importance().head(10))
+    # Save model
+    forecaster.save_model("../models/xgboost_pm25.pkl")
