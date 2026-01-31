@@ -15,112 +15,133 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-class ModelExplainer:
-    """Provides interpretability for forecasting models using SHAP."""
+class PollutionExplainer:
+    """
+    Simple SHAP-based explainer for air quality models.
+    Identifies top contributing factors to prediction.
+    """
     
-    def __init__(self, model, feature_names: Optional[List[str]] = None):
+    def __init__(self, model, X_background: Optional[pd.DataFrame] = None):
+        """
+        Initialize explainer.
+        
+        Args:
+            model: Trained XGBoost model
+            X_background: Background data for SHAP (optional for TreeExplainer)
+        """
         self.model = model
-        self.feature_names = feature_names
-        self.explainer = None
-        self.shap_values = None
-        
-    def initialize_explainer(self, X_background: np.ndarray, explainer_type: str = 'tree'):
-        """Initialize the SHAP explainer with background data."""
         try:
-            if explainer_type == 'tree':
-                self.explainer = shap.TreeExplainer(self.model)
-            elif explainer_type == 'kernel':
-                self.explainer = shap.KernelExplainer(self.model.predict, X_background[:100])
-            else:
-                self.explainer = shap.Explainer(self.model, X_background[:100])
-            logger.info(f"Initialized {explainer_type} explainer")
+            # TreeExplainer is best for XGBoost/RandomForest
+            self.explainer = shap.TreeExplainer(model)
+            logger.info("Initialized SHAP TreeExplainer")
         except Exception as e:
-            logger.warning(f"TreeExplainer failed, using KernelExplainer: {e}")
-            self.explainer = shap.KernelExplainer(self.model.predict, X_background[:50])
-    
-    def compute_shap_values(self, X: np.ndarray) -> np.ndarray:
-        """Compute SHAP values for given input data."""
-        if self.explainer is None:
-            raise ValueError("Explainer not initialized. Call initialize_explainer first.")
-        self.shap_values = self.explainer.shap_values(X)
-        return self.shap_values
-    
-    def get_feature_importance(self, X: np.ndarray) -> pd.DataFrame:
-        """Get global feature importance from SHAP values."""
-        if self.shap_values is None:
-            self.compute_shap_values(X)
+            logger.warning(f"TreeExplainer failed, falling back to default: {e}")
+            self.explainer = shap.Explainer(model)
+            
+    def get_top_factors(self, X_current: pd.DataFrame, n: int = 3) -> Dict:
+        """
+        Get top contributing features for a single valid observation.
         
-        importance = np.abs(self.shap_values).mean(axis=0)
-        names = self.feature_names or [f'feature_{i}' for i in range(len(importance))]
+        Args:
+            X_current: DataFrame with current conditions (single row)
+            n: Number of top factors to return
+            
+        Returns:
+            Dictionary with top factors and metadata
+        """
+        try:
+            # Ensure X_current is a DataFrame
+            if isinstance(X_current, pd.Series):
+                X_current = X_current.to_frame().T
+            
+            # Calculate SHAP values
+            shap_values = self.explainer.shap_values(X_current)
+            
+            # Handle different SHAP output formats (array vs explanations object)
+            if isinstance(shap_values, list):
+                shap_values = shap_values[0]
+            
+            # For a single prediction, shap_values is typically (1, n_features)
+            # Flatten if necessary
+            if len(shap_values.shape) > 1:
+                sv = shap_values[0]
+            else:
+                sv = shap_values
+                
+            # Get feature names
+            feature_names = X_current.columns.tolist()
+            
+            # Create list of (feature, contribution)
+            contributions = []
+            for feat, val in zip(feature_names, sv):
+                contributions.append({
+                    'feature': feat,
+                    'contribution': float(val),
+                    'direction': 'increases' if val > 0 else 'decreases'
+                })
+            
+            # Sort by absolute contribution magnitude
+            contributions.sort(key=lambda x: abs(x['contribution']), reverse=True)
+            
+            return {
+                'top_factors': contributions[:n]
+            }
+            
+        except Exception as e:
+            logger.error(f"Error calculating top factors: {e}")
+            return {'top_factors': []}
+
+    def plot_feature_importance(self, save_path: Optional[str] = None):
+        """
+        Generate simple feature importance plot.
         
-        return pd.DataFrame({
-            'feature': names,
-            'importance': importance,
-            'importance_pct': importance / importance.sum() * 100
-        }).sort_values('importance', ascending=False).reset_index(drop=True)
-    
-    def explain_prediction(self, X_single: np.ndarray, prediction: float) -> Dict:
-        """Explain a single prediction."""
-        if self.explainer is None:
-            raise ValueError("Explainer not initialized")
-        
-        shap_vals = self.explainer.shap_values(X_single.reshape(1, -1))[0]
-        names = self.feature_names or [f'feature_{i}' for i in range(len(shap_vals))]
-        
-        contributions = sorted(zip(names, shap_vals, X_single), key=lambda x: abs(x[1]), reverse=True)
-        
-        return {
-            'prediction': prediction,
-            'base_value': float(self.explainer.expected_value) if hasattr(self.explainer, 'expected_value') else 0,
-            'top_contributors': [{'feature': f, 'contribution': round(c, 4), 'value': round(v, 4)} 
-                                for f, c, v in contributions[:5]],
-            'all_contributions': {f: round(c, 4) for f, c, _ in contributions}
-        }
-    
-    def plot_summary(self, X: np.ndarray, save_path: Optional[str] = None):
-        """Generate SHAP summary plot."""
-        if self.shap_values is None:
-            self.compute_shap_values(X)
-        
-        plt.figure(figsize=(10, 8))
-        shap.summary_plot(self.shap_values, X, feature_names=self.feature_names, show=False)
-        plt.tight_layout()
-        
-        if save_path:
-            plt.savefig(save_path, dpi=150, bbox_inches='tight')
-            logger.info(f"Summary plot saved to {save_path}")
-        plt.close()
-    
-    def plot_waterfall(self, X_single: np.ndarray, save_path: Optional[str] = None):
-        """Generate waterfall plot for single prediction."""
-        if self.explainer is None:
-            raise ValueError("Explainer not initialized")
-        
-        shap_vals = self.explainer(X_single.reshape(1, -1))
-        plt.figure(figsize=(10, 6))
-        shap.plots.waterfall(shap_vals[0], show=False)
-        plt.tight_layout()
-        
-        if save_path:
-            plt.savefig(save_path, dpi=150, bbox_inches='tight')
-        plt.close()
-    
-    def generate_explanation_text(self, explanation: Dict) -> str:
-        """Generate human-readable explanation text."""
-        lines = [f"Predicted AQI: {explanation['prediction']:.1f}", "", "Key factors:"]
-        
-        for item in explanation['top_contributors'][:3]:
-            direction = "increased" if item['contribution'] > 0 else "decreased"
-            lines.append(f"  • {item['feature']}: {direction} prediction by {abs(item['contribution']):.2f}")
-        
-        return "\n".join(lines)
+        Args:
+            save_path: Optional path to save the plot
+        """
+        try:
+            # We can't easily plot global importance without stored shap_values from a large dataset.
+            # So we'll use the model's native feature importance if available, 
+            # or skip global summary if we only have the explainer.
+            
+            if hasattr(self.model, 'feature_importances_') and hasattr(self.model, 'feature_names_in_'):
+                # Use XGBoost/Sklearn built-in importance
+                importances = self.model.feature_importances_
+                features = self.model.feature_names_in_
+                
+                indices = np.argsort(importances)[::-1][:10] # Top 10
+                
+                plt.figure(figsize=(10, 6))
+                plt.title("Feature Importance (Top 10)")
+                plt.bar(range(len(indices)), importances[indices], align='center')
+                plt.xticks(range(len(indices)), [features[i] for i in indices], rotation=45, ha='right')
+                plt.tight_layout()
+                
+                if save_path:
+                    plt.savefig(save_path)
+                    logger.info(f"Saved feature importance plot to {save_path}")
+                else:
+                    plt.show()
+                plt.close()
+            else:
+                logger.warning("Model does not support native feature importance plotting")
+                
+        except Exception as e:
+            logger.error(f"Error plotting feature importance: {e}")
 
 
 def explain_forecast(model, X: np.ndarray, feature_names: List[str], prediction: float) -> Dict:
-    """Quick function to explain a single forecast."""
-    explainer = ModelExplainer(model, feature_names)
-    explainer.initialize_explainer(X)
-    return explainer.explain_prediction(X[-1], prediction)
+    """Quick wrapper for backward compatibility."""
+    try:
+        if isinstance(X, np.ndarray):
+            X_df = pd.DataFrame(X.reshape(1, -1), columns=feature_names)
+        else:
+            X_df = X
+            
+        explainer = PollutionExplainer(model)
+        return explainer.get_top_factors(X_df)
+    except Exception as e:
+        logger.error(f"explain_forecast failed: {e}")
+        return {}
 
 
 def generate_explanation(
@@ -203,20 +224,17 @@ def generate_explanation(
 if __name__ == "__main__":
     from sklearn.ensemble import RandomForestRegressor
     
+    # Simple test
     np.random.seed(42)
-    X = np.random.randn(100, 5)
-    y = X[:, 0] * 2 + X[:, 1] * 1.5 + np.random.randn(100) * 0.1
+    X = pd.DataFrame(np.random.randn(10, 5), columns=['f1', 'f2', 'f3', 'f4', 'f5'])
+    y = X['f1'] * 2 + X['f2'] * -1.5 + np.random.randn(10) * 0.1
     
-    model = RandomForestRegressor(n_estimators=50, random_state=42)
+    model = RandomForestRegressor(n_estimators=10, random_state=42)
     model.fit(X, y)
     
-    feature_names = ['pm25_lag', 'temperature', 'humidity', 'wind_speed', 'hour']
-    explainer = ModelExplainer(model, feature_names)
-    explainer.initialize_explainer(X)
+    explainer = PollutionExplainer(model)
     
-    importance = explainer.get_feature_importance(X)
-    print("Feature Importance:")
-    print(importance)
-    
-    explanation = explainer.explain_prediction(X[0], model.predict(X[:1])[0])
-    print("\n" + explainer.generate_explanation_text(explanation))
+    print("Top factors for first sample:")
+    result = explainer.get_top_factors(X.iloc[0:1])
+    print(result)
+
