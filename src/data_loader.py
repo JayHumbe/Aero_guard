@@ -25,7 +25,21 @@ try:
     TQDM_AVAILABLE = True
 except ImportError:
     TQDM_AVAILABLE = False
+    TQDM_AVAILABLE = True
+except ImportError:
+    TQDM_AVAILABLE = False
     logger.warning("tqdm not installed. Progress bars disabled. Install with: pip install tqdm")
+
+# Determine project root to import config
+import sys
+import os
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+try:
+    from config import get_mock_sensors
+except ImportError:
+    # Fallback if config cannot be imported
+    def get_mock_sensors(city):
+        return pd.DataFrame([{'name': f"{city} Center", 'lat': 0, 'lon': 0}])
 
 
 def retry_with_backoff(max_retries: int = 3, base_delay: float = 1.0):
@@ -538,13 +552,31 @@ class OpenAQDataLoader:
         wind_speed = np.abs(np.random.normal(5, 3, n_points))
         wind_direction = np.random.uniform(0, 360, n_points)
         
+        # Use realistic station name from configuration
+        try:
+            realistic_sensors = get_mock_sensors(city)
+            if not realistic_sensors.empty:
+                # Pick the first one as primary mock
+                mock_station = realistic_sensors.iloc[0]
+                location_name = mock_station.get('name', f'{city} Central')
+                lat = mock_station.get('lat', city_info['lat'])
+                lon = mock_station.get('lon', city_info['lon'])
+            else:
+                location_name = f'{city} Mock Station'
+                lat = city_info['lat']
+                lon = city_info['lon']
+        except Exception:
+            location_name = f'{city} Mock Station'
+            lat = city_info['lat']
+            lon = city_info['lon']
+
         df = pd.DataFrame({
             'timestamp': timestamps,
             'location_id': 1,
-            'location': f'{city} Mock Station',
+            'location': location_name,
             'city': city,
-            'latitude': city_info['lat'],
-            'longitude': city_info['lon'],
+            'latitude': lat,
+            'longitude': lon,
             'parameter': parameter,
             'value': values.round(1),
             parameter: values.round(1),
