@@ -8,13 +8,6 @@ interface PollutionMapProps {
   data: any
 }
 
-interface HeatmapPoint {
-  lat: number
-  lon: number
-  pm25: number
-  intensity: number
-}
-
 interface Sensor {
   name: string
   pm25: number
@@ -44,14 +37,10 @@ export default function PollutionMap({ city, data }: PollutionMapProps) {
   const mapRef = useRef<HTMLDivElement>(null)
   const mapInstanceRef = useRef<any>(null)
   const [mapLoaded, setMapLoaded] = useState(false)
-  const [heatmapData, setHeatmapData] = useState<HeatmapPoint[]>([])
-  const [showHeatmap, setShowHeatmap] = useState(true)
 
   const sensors: Sensor[] = data?.sensors || [
-    { name: 'North Zone', pm25: 85, lat: 28.7, lon: 77.1 },
-    { name: 'Central Zone', pm25: 72, lat: 28.6, lon: 77.2 },
-    { name: 'South Zone', pm25: 68, lat: 28.5, lon: 77.2 },
-    { name: 'East Zone', pm25: 90, lat: 28.6, lon: 77.3 },
+    { name: 'Home', pm25: 42, lat: 28.62, lon: 77.20 },
+    { name: 'Downtown Park', pm25: 48, lat: 28.60, lon: 77.24 },
   ]
 
   const getColor = (pm25: number) => {
@@ -61,20 +50,12 @@ export default function PollutionMap({ city, data }: PollutionMapProps) {
     return '#ef4444'
   }
 
-  useEffect(() => {
-    const fetchHeatmap = async () => {
-      try {
-        const response = await fetch(`http://localhost:8000/api/heatmap?city=${city}&resolution=30`)
-        const result = await response.json()
-        if (result.heatmap_points && result.heatmap_points.length > 0) {
-          setHeatmapData(result.heatmap_points)
-        }
-      } catch (error) {
-        console.error('Heatmap fetch error:', error)
-      }
-    }
-    fetchHeatmap()
-  }, [city])
+  const getStatus = (pm25: number) => {
+    if (pm25 <= 50) return ''
+    if (pm25 <= 100) return '(Moderate)'
+    if (pm25 <= 150) return '(Unhealthy)'
+    return '(Hazardous)'
+  }
 
   useEffect(() => {
     if (!mapRef.current || mapInstanceRef.current) return
@@ -88,43 +69,78 @@ export default function PollutionMap({ city, data }: PollutionMapProps) {
 
         const map = L.map(mapRef.current!, {
           center: [lat, lng],
-          zoom: 11,
+          zoom: 13,
+          zoomControl: false,
+          attributionControl: false,
         })
         mapInstanceRef.current = map
 
-        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-          attribution: '© OpenStreetMap',
+        // Dark transparent map - allows background to show through
+        L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}{r}.png', {
           maxZoom: 19,
+          opacity: 0.6,
         }).addTo(map)
 
+        // Add styled pin markers matching the design
         sensors.forEach((sensor: Sensor) => {
           const color = getColor(sensor.pm25)
-          
-          L.circleMarker([sensor.lat, sensor.lon], {
-            radius: 15,
-            fillColor: color,
-            color: '#fff',
-            weight: 4,
-            opacity: 1,
-            fillOpacity: 0.9
-          })
-          .bindPopup(`
-            <div style="padding: 12px; font-family: system-ui; text-align: center;">
-              <div style="font-weight: bold; margin-bottom: 8px; font-size: 14px;">${sensor.name}</div>
-              <div style="font-size: 28px; font-weight: bold; color: ${color};">${sensor.pm25}</div>
-              <div style="font-size: 12px; color: #666;">µg/m³</div>
-            </div>
-          `)
-          .addTo(map)
+          const status = getStatus(sensor.pm25)
 
-          L.marker([sensor.lat, sensor.lon], {
-            icon: L.divIcon({
-              className: '',
-              html: `<div style="background: white; padding: 6px 12px; border-radius: 8px; font-weight: bold; font-size: 12px; color: #1e293b; box-shadow: 0 2px 8px rgba(0,0,0,0.3); border: 2px solid ${color}; white-space: nowrap; margin-top: -50px; margin-left: -50px;">${sensor.name}</div>`,
-              iconSize: [100, 40],
-              iconAnchor: [50, 50]
-            })
-          }).addTo(map)
+          // Teardrop pin marker with glow
+          const pinIcon = L.divIcon({
+            className: '',
+            html: `
+              <div style="position: relative; width: 32px; height: 44px; filter: drop-shadow(0 0 8px ${color}) drop-shadow(0 4px 8px rgba(0,0,0,0.5));">
+                <svg viewBox="0 0 24 36" style="width: 32px; height: 44px;">
+                  <defs>
+                    <linearGradient id="pinGrad${sensor.pm25}" x1="0%" y1="0%" x2="100%" y2="100%">
+                      <stop offset="0%" style="stop-color:${color};stop-opacity:1" />
+                      <stop offset="100%" style="stop-color:${color}99;stop-opacity:1" />
+                    </linearGradient>
+                  </defs>
+                  <path d="M12 0C5.4 0 0 5.4 0 12c0 9 12 24 12 24s12-15 12-24c0-6.6-5.4-12-12-12z" 
+                        fill="url(#pinGrad${sensor.pm25})" />
+                  <circle cx="12" cy="11" r="4" fill="white" opacity="0.95"/>
+                </svg>
+              </div>
+            `,
+            iconSize: [32, 44],
+            iconAnchor: [16, 44],
+          })
+
+          L.marker([sensor.lat, sensor.lon], { icon: pinIcon }).addTo(map)
+
+          // Glassmorphic floating label below pin
+          const labelIcon = L.divIcon({
+            className: '',
+            html: `
+              <div style="
+                background: linear-gradient(135deg, rgba(20,30,50,0.95) 0%, rgba(30,45,70,0.9) 100%);
+                backdrop-filter: blur(12px);
+                -webkit-backdrop-filter: blur(12px);
+                padding: 10px 16px;
+                border-radius: 12px;
+                font-weight: 600;
+                font-size: 12px;
+                color: white;
+                box-shadow: 0 8px 32px rgba(0,0,0,0.4), 0 0 0 1px rgba(255,255,255,0.1);
+                white-space: nowrap;
+                font-family: system-ui, -apple-system, sans-serif;
+                text-align: center;
+                line-height: 1.4;
+              ">
+                <div style="color: ${color}; font-weight: 700; margin-bottom: 2px;">${sensor.name}:</div>
+                <div>
+                  <span style="font-size: 14px; font-weight: 700;">${sensor.pm25} AQI</span>
+                  ${status ? `<span style="font-size: 10px; color: rgba(255,255,255,0.6); margin-left: 4px;">${status}</span>` : ''}
+                </div>
+              </div>
+            `,
+            iconSize: [160, 60],
+            iconAnchor: [80, -8],
+          })
+
+          L.marker([sensor.lat, sensor.lon], { icon: labelIcon }).addTo(map)
         })
 
         setMapLoaded(true)
@@ -144,77 +160,66 @@ export default function PollutionMap({ city, data }: PollutionMapProps) {
   }, [])
 
   useEffect(() => {
-    if (!mapInstanceRef.current || !mapLoaded) return
-
-    const addHeatmap = async () => {
-      try {
-        const L = (await import('leaflet')).default
-        
-        mapInstanceRef.current.eachLayer((layer: any) => {
-          if (layer.options && layer.options.isHeatmap) {
-            mapInstanceRef.current.removeLayer(layer)
-          }
-        })
-        
-        if (showHeatmap && heatmapData.length > 0) {
-          heatmapData.forEach(point => {
-            const color = point.pm25 <= 50 ? '#10b981' : 
-                         point.pm25 <= 100 ? '#f59e0b' : 
-                         point.pm25 <= 150 ? '#f97316' : '#ef4444'
-            
-            L.circleMarker([point.lat, point.lon], {
-              radius: 6,
-              fillColor: color,
-              color: color,
-              weight: 0,
-              opacity: 0.5,
-              fillOpacity: 0.5,
-              isHeatmap: true
-            } as any).addTo(mapInstanceRef.current)
-          })
-        }
-      } catch (error) {
-        console.error('Heatmap error:', error)
-      }
+    if (mapInstanceRef.current && cityCoords[city]) {
+      mapInstanceRef.current.setView(cityCoords[city], 13)
     }
-
-    addHeatmap()
-  }, [heatmapData, showHeatmap, mapLoaded])
+  }, [city])
 
   return (
-    <motion.div initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.3 }} className="glass rounded-3xl p-6 md:p-8">
-      <div className="flex items-center justify-between mb-6">
-        <h2 className="text-2xl font-bold">Pollution Heatmap</h2>
-        <button onClick={() => setShowHeatmap(!showHeatmap)} className="px-4 py-2 text-sm font-medium rounded-lg transition-colors" style={{ background: showHeatmap ? '#3b82f6' : '#e5e7eb', color: showHeatmap ? 'white' : '#374151' }}>
-          {showHeatmap ? '🧠 Hide' : '🧠 Show'} Spatial Interpolation
-        </button>
-      </div>
-      
-      <div ref={mapRef} className="h-80 rounded-2xl overflow-hidden border-2 border-slate-300 bg-slate-100" style={{ position: 'relative' }}>
-        {!mapLoaded && (
-          <div className="absolute inset-0 flex items-center justify-center bg-slate-100">
-            <div className="text-slate-600">Loading map...</div>
-          </div>
-        )}
-      </div>
+    <motion.div
+      initial={{ opacity: 0, y: 20 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ delay: 0.5 }}
+      className="relative mt-4"
+    >
+      {/* 3D Perspective Wrapper */}
+      <div
+        style={{
+          perspective: '800px',
+          perspectiveOrigin: 'center bottom',
+        }}
+      >
+        <div
+          className="relative overflow-hidden"
+          style={{
+            transform: 'rotateX(15deg)',
+            transformOrigin: 'center bottom',
+            borderRadius: '20px',
+            background: 'linear-gradient(135deg, rgba(10,15,26,0.5) 0%, rgba(20,30,50,0.3) 100%)',
+            boxShadow: `
+              0 -5px 40px rgba(34, 211, 238, 0.15),
+              0 40px 80px -20px rgba(0, 0, 0, 0.8),
+              0 0 0 1px rgba(34, 211, 238, 0.2)
+            `,
+          }}
+        >
+          {/* Top cyan glow edge */}
+          <div
+            className="absolute top-0 left-0 right-0 h-1 z-20"
+            style={{
+              background: 'linear-gradient(90deg, transparent 10%, rgba(34, 211, 238, 0.8) 50%, transparent 90%)',
+              boxShadow: '0 0 30px rgba(34, 211, 238, 0.6)',
+            }}
+          />
 
-      <div className="mt-6 space-y-3">
-        {heatmapData.length > 0 && (
-          <div className="p-3 bg-blue-50 rounded-xl border border-blue-200">
-            <p className="text-xs font-medium text-blue-900">🗺️ Spatial Interpolation: {heatmapData.length} points (IDW method)</p>
+          {/* Map container with transparent background */}
+          <div
+            ref={mapRef}
+            className="h-64 md:h-72 w-full"
+            style={{
+              background: 'transparent',
+            }}
+          >
+            {!mapLoaded && (
+              <div className="absolute inset-0 flex items-center justify-center z-10" style={{ background: 'rgba(10,15,26,0.5)' }}>
+                <motion.div
+                  animate={{ rotate: 360 }}
+                  transition={{ duration: 1, repeat: Infinity, ease: 'linear' }}
+                  className="w-8 h-8 border-2 border-primary-400 border-t-transparent rounded-full"
+                />
+              </div>
+            )}
           </div>
-        )}
-        
-        <div className="grid grid-cols-2 gap-3">
-        {sensors.map((sensor: Sensor, index: number) => (
-          <motion.div key={sensor.name} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.7 + index * 0.1 }} className="flex items-center gap-2 p-3 bg-white rounded-xl border border-slate-200">
-            <div className="w-3 h-3 rounded-full" style={{ backgroundColor: getColor(sensor.pm25) }} />
-            <div className="flex-1">
-              <p className="text-xs font-medium text-slate-900">{sensor.name}</p>
-              <p className="text-xs text-slate-600">{sensor.pm25} µg/m³</p>
-            </div>
-          </motion.div>
-        ))}
         </div>
       </div>
     </motion.div>

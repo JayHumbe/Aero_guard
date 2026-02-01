@@ -18,51 +18,51 @@ export default function Header({ city, onCityChange, persona, onPersonaChange }:
     <motion.header
       initial={{ opacity: 0, y: -20 }}
       animate={{ opacity: 1, y: 0 }}
-      className="glass rounded-3xl p-6 md:p-8"
+      transition={{ duration: 0.5 }}
+      className="flex items-center justify-between mb-6"
     >
-      <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <motion.div
-            animate={{ rotate: [0, 360] }}
-            transition={{ duration: 20, repeat: Infinity, ease: 'linear' }}
-            className="w-12 h-12 bg-gradient-to-br from-primary to-secondary rounded-2xl flex items-center justify-center"
+      {/* Logo */}
+      <div className="flex items-center gap-3">
+        <motion.div
+          animate={{ rotate: [0, 360] }}
+          transition={{ duration: 20, repeat: Infinity, ease: 'linear' }}
+          className="w-10 h-10 bg-gradient-to-br from-primary-400 to-secondary-500 rounded-xl flex items-center justify-center shadow-neon-cyan"
+        >
+          <Wind className="w-5 h-5 text-white" />
+        </motion.div>
+        <h1 className="text-2xl font-bold gradient-text">
+          AeroGuard
+        </h1>
+      </div>
+
+      {/* Controls */}
+      <div className="flex items-center gap-4">
+        {/* City Selector */}
+        <div className="flex items-center gap-2 glass-card px-4 py-2">
+          <MapPin className="w-4 h-4 text-primary-400" />
+          <select
+            value={city}
+            onChange={(e) => onCityChange(e.target.value)}
+            className="bg-transparent text-white text-sm font-medium focus:outline-none cursor-pointer"
           >
-            <Wind className="w-6 h-6 text-white" />
-          </motion.div>
-          <div>
-            <h1 className="text-3xl md:text-4xl font-bold bg-gradient-to-r from-primary to-secondary bg-clip-text text-transparent">
-              AeroGuard
-            </h1>
-            <p className="text-sm text-slate-600">AI-Powered Air Quality Forecaster</p>
-          </div>
+            {cities.map((c) => (
+              <option key={c} value={c} className="bg-navy-900 text-white">{c}</option>
+            ))}
+          </select>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2">
-            <MapPin className="w-5 h-5 text-primary" />
-            <select
-              value={city}
-              onChange={(e) => onCityChange(e.target.value)}
-              className="glass px-4 py-2 rounded-xl font-medium focus:outline-none focus:ring-2 focus:ring-primary"
-            >
-              {cities.map((c) => (
-                <option key={c} value={c}>{c}</option>
-              ))}
-            </select>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <User className="w-5 h-5 text-secondary" />
-            <select
-              value={persona}
-              onChange={(e) => onPersonaChange(e.target.value)}
-              className="glass px-4 py-2 rounded-xl font-medium focus:outline-none focus:ring-2 focus:ring-secondary"
-            >
-              {personas.map((p) => (
-                <option key={p} value={p}>{p}</option>
-              ))}
-            </select>
-          </div>
+        {/* Persona Selector */}
+        <div className="flex items-center gap-2 glass-card px-4 py-2">
+          <User className="w-4 h-4 text-secondary-400" />
+          <select
+            value={persona}
+            onChange={(e) => onPersonaChange(e.target.value)}
+            className="bg-transparent text-white text-sm font-medium focus:outline-none cursor-pointer"
+          >
+            {personas.map((p) => (
+              <option key={p} value={p} className="bg-navy-900 text-white">{p}</option>
+            ))}
+          </select>
         </div>
       </div>
     </motion.header>
