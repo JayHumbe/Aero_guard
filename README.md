@@ -31,18 +31,37 @@ Real-time air quality monitoring and forecasting using hybrid ML models (LSTM + 
 
 ## Installation
 
-### Backend
+### Quick Start (Automated)
+
+**Windows:**
+```bash
+.\setup.bat
+```
+
+**macOS/Linux:**
+```bash
+chmod +x setup.sh
+./setup.sh
+```
+
+### Manual Installation
+
+**Backend:**
 ```bash
 pip install -r requirements.txt
+cp .env.example .env
 python api.py
 ```
 
-### Frontend
+**Frontend:**
 ```bash
 cd frontend
 npm install
+cp .env.example .env.local
 npm run dev
 ```
+
+See [INSTALLATION.md](INSTALLATION.md) for detailed setup, troubleshooting, and data initialization guides.
 
 ## API Endpoints
 
@@ -74,10 +93,29 @@ npm run dev
 
 ## Usage
 
-1. Start backend: `python api.py`
-2. Start frontend: `cd frontend && npm run dev`
-3. Open http://localhost:3000
-4. Select city and persona
+1. Run setup script (see Installation above)
+2. Start backend: `python api.py`
+3. Start frontend: `cd frontend && npm run dev`
+4. Open http://localhost:3000
+5. Select city and persona to view forecast and recommendations
+
+## Configuration
+
+Both backend and frontend require `.env` files for configuration:
+- Backend: Create `.env` from `.env.example`
+- Frontend: Create `frontend/.env.local` from `frontend/.env.example`
+
+See [INSTALLATION.md](INSTALLATION.md) for all configuration options.
+
+## Data & Models
+
+The project includes:
+- ✅ Pre-trained XGBoost model (`models/xgboost_pm25.pkl`)
+- ⏳ LSTM models (requires training with real data)
+- 📊 Data fetching from OpenAQ API (run `python get_data.py`)
+- 🔄 Full pipeline with preprocessing & training (run `python run_pipeline.py`)
+
+See [INSTALLATION.md](INSTALLATION.md#data--models) for detailed instructions.
 5. View forecast and heatmap
 
 ## License
