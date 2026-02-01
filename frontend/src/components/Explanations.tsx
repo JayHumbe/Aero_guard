@@ -1,13 +1,17 @@
 import React from 'react';
 
 interface ExplanationsProps {
-  explanations: string[];
+  explanations: any;
 }
 
 const Explanations: React.FC<ExplanationsProps> = ({ explanations }) => {
-  if (!explanations || explanations.length === 0) {
-    return null;
-  }
+  if (!explanations) return null;
+  
+  const items = Array.isArray(explanations) 
+    ? explanations 
+    : Object.values(explanations);
+  
+  if (items.length === 0) return null;
 
   return (
     <div className="bg-white rounded-lg shadow-md p-6 mb-6">
@@ -19,7 +23,7 @@ const Explanations: React.FC<ExplanationsProps> = ({ explanations }) => {
       </h3>
       
       <div className="space-y-3">
-        {explanations.map((explanation, index) => (
+        {items.map((explanation, index) => (
           <div key={index} className="flex items-start">
             <div className="flex-shrink-0 w-2 h-2 bg-blue-400 rounded-full mt-2 mr-3"></div>
             <p className="text-gray-700 text-sm leading-relaxed">{explanation}</p>
